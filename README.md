@@ -1,4 +1,4 @@
-# Diarrhizer 2.21
+# Diarrhizer 2.22
 
 By MRIMSH
 
@@ -8,7 +8,7 @@ input audio/video file → FFmpeg → WhisperX (ASR + alignment) → speaker dia
 Two front ends share one pipeline: a desktop GUI (`python -m diarrhizer_gui.app`, see [GUI](#gui))
 and a CLI (`python -m diarrhizer run …`).
 
-**2.21** is the shared application version for the CLI, desktop GUI and Windows launcher.
+**2.22** is the shared application version for the CLI, desktop GUI and Windows launcher.
 Check it with `python -m diarrhizer --version`; the GUI shows it in the window title and sidebar.
 Click the sidebar version to browse the local release notes. The launcher checks for updates at
 startup and hourly, highlights newer versions, and can show the commit message for the version on main.
@@ -786,7 +786,7 @@ are never migrated automatically; a key overwritten by an older version must be 
   `model/list`, Claude Code's own list with its descriptions and prices, `GET /models` for API providers; for
   subscriptions this happens by itself once you are signed in). The field is a list that also accepts a typed
   model id; for a subscription the first entry is the tool's own default.
-* **Limits and cost, as far as the provider tells.** ChatGPT: the plan's usage windows (percent used, reset time)
+* **Limits and cost, as far as the provider tells.** ChatGPT: the plan's usage windows (percent used, local reset time)
   and credits, read from Codex and shown in the account box and after every summary; tokens per request.
   Claude: tokens, a cost estimate from Claude Code (list prices — a subscription is not billed per token) and
   the rate-limit status that came with the reply; Claude has no limits query, so **Обновить лимиты** sends a

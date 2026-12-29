@@ -1,6 +1,7 @@
 import numpy as np
 
 from diarrhizer import voice_profiles
+from diarrhizer.adapters.ffmpeg import FFmpegAdapter
 from diarrhizer.adapters.speaker_embedding import SpeakerEmbedding, _clean_sample
 from diarrhizer.projects import change_participant, ensure_scope, participants
 from diarrhizer.transcript import load_transcript, save_revision
@@ -126,6 +127,8 @@ def test_clean_sample_keeps_syllable_gaps_but_never_joins_across_a_pause():
 
 
 def test_center_encoding_uses_actual_pcm_and_rejects_silence_or_truncation(monkeypatch, tmp_path):
+    # This test supplies decoded PCM directly, including on hosts with no FFmpeg executable.
+    monkeypatch.setattr(FFmpegAdapter, "_verify_ffmpeg", lambda self, path: None)
     encoder = SpeakerEmbedding()
     samples = np.linspace(0, .1, 20000, dtype="<f4")
     monkeypatch.setattr(encoder._ffmpeg, "decode_excerpt", lambda *_: samples.tobytes())

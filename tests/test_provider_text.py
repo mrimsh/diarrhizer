@@ -3,6 +3,7 @@ reported is described - an absent field gives no text, and nothing is invented t
 """
 
 import re
+from datetime import datetime
 
 import pytest
 
@@ -60,6 +61,18 @@ def test_window_names_drop_raw_machine_labels_when_the_length_is_known():
     assert provider_text.window_name({"label": "five_hour", "window_minutes": 300}) == "5 ч"
     assert provider_text.window_name({"label": "five_hour", "window_minutes": None}) == "five_hour"
     assert provider_text.window_name({}) == "окно лимита"
+
+
+def test_reset_time_keeps_cyrillic_out_of_the_windows_locale(monkeypatch):
+    class NarrowLocale(datetime):
+        def strftime(self, fmt):
+            fmt.encode("ascii")
+            return super().strftime(fmt)
+
+    monkeypatch.setattr(provider_text, "datetime", NarrowLocale)
+    local = datetime(2026, 1, 2, 3, 4)
+    assert provider_text.reset_text(local.timestamp()) == "сброс 02.01 в 03:04"
+    assert provider_text.reset_text(None) == ""
 
 
 def test_a_window_line_has_percent_status_and_reset_time():

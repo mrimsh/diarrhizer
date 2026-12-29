@@ -94,10 +94,17 @@ def window_name(window: dict) -> str:
     return ", ".join(part for part in (label, length) if part) or "окно лимита"
 
 
+# [SEMANTIC-BEGIN] GUI:LIMIT_RESET
+# @purpose: Show the provider's limit reset in local time across Windows locales
+# @description: Format numeric fields directly. Python 3.11 strftime may reject Cyrillic literals.
+# @inputs: optional Unix timestamp
+# @outputs: local day, month, hour and minute, or an empty string when absent
 def reset_text(resets_at: Optional[float]) -> str:
     if not isinstance(resets_at, (int, float)):
         return ""
-    return "сброс " + datetime.fromtimestamp(resets_at).strftime("%d.%m в %H:%M")
+    local = datetime.fromtimestamp(resets_at)
+    return f"сброс {local.day:02d}.{local.month:02d} в {local.hour:02d}:{local.minute:02d}"
+# [SEMANTIC-END] GUI:LIMIT_RESET
 
 
 def window_text(window: dict) -> str:
