@@ -269,22 +269,38 @@ def test_launcher_defaults_preserve_gui_changes_until_configuration_changes(plan
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows shortcut contract")
 def test_real_shortcut_targets_pythonw_with_unicode_arguments(plan):
+    from venv import EnvBuilder
+
     state, file, _ = plan
-    state.settings.venv = sys.prefix
+    EnvBuilder().create(state.settings.venv)
+    Path(state.settings.config_dir).mkdir()
     state.ready = True
-    file = file.parent / "настройки % $ ' пробел.json"
-    shortcut = file.parent / "Diarrhizer тест.lnk"
+    file = file.parent / "данные 測試 % $ ' пробел" / "настройки.json"
+    shortcut = file.parent / "Diarrhizer тест 測試.lnk"
     launch.create_shortcut(file, state, shortcut)
-    script = ("$l=(New-Object -ComObject WScript.Shell).CreateShortcut("
-              + launch._literal(str(shortcut)) + "); "
-              "@{target=$l.TargetPath;args=$l.Arguments;cwd=$l.WorkingDirectory}|ConvertTo-Json -Compress")
+    assert shortcut.is_file()
+    script = ("$l=(New-Object -ComObject Shell.Application).NameSpace("
+              + launch._literal(str(shortcut.parent)) + ").ParseName(" + launch._literal(shortcut.name) + ").GetLink; "
+              "@{target=$l.Path;args=$l.Arguments;cwd=$l.WorkingDirectory}|ConvertTo-Json -Compress")
     raw = system.capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", launch._encoded(script)])
     assert raw.startswith("{"), repr(raw)
     facts = json.loads(raw)
-    assert Path(facts["target"]).resolve() == setup.environment_python(sys.prefix, windowed=True).resolve()
+    assert Path(facts["target"]).resolve() == setup.environment_python(state.settings.venv, windowed=True).resolve()
     assert "-I" in facts["args"]
     assert str(file.parent / "gui_entry.py") in facts["args"]
     assert Path(facts["cwd"]).resolve() == Path(state.settings.config_dir).resolve()
+
+
+def test_shortcut_failure_keeps_previous_file(plan, monkeypatch):
+    state, file, _ = plan
+    state.ready = True
+    shortcut = file.parent / "Diarrhizer.lnk"
+    shortcut.parent.mkdir()
+    shortcut.write_bytes(b"existing")
+    monkeypatch.setattr(launch, "capture", lambda *_: "")
+    with pytest.raises(OSError):
+        launch.create_shortcut(file, state, shortcut)
+    assert shortcut.read_bytes() == b"existing"
 
 
 def test_launcher_import_does_not_load_processing_or_qt():

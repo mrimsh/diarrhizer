@@ -84,12 +84,13 @@ class _QueueLogHandler(logging.Handler):
 #   reports the new turn.
 #   run_account_task() runs one account action of a subscription provider (status, sign in, sign out, model
 #   list, limits - ADAPTER:LLM_ACCOUNTS); a sign-in reports the address to open as an ("event", ...) message.
+#   run_voice_task() computes embeddings from saved job audio. Profile and name writes stay in the GUI.
 # @inputs: queue, mode + run_pipeline() kwargs (picklable) | queue | job_dir + template/provider dicts + note | provider dict + env
 # @outputs: tuples on the queue (see module docstring)
 # @sideEffects: Everything run_pipeline does (files, GPU, model downloads); doctor's imports and probes;
 #   a summary sends the transcript to the provider and writes the job's summary/ folder
 # @errors: None raised - reported over the queue
-# @see: GUI:CHILD_PROCESS, GUI:PIPELINE_WORKER, GUI:LLM_WORKER, PIPELINE:RUNNER, DIAGNOSTICS:DOCTOR, SUMMARY:JOB, ADAPTER:LLM_ACCOUNTS
+# @see: GUI:CHILD_PROCESS, GUI:PIPELINE_WORKER, GUI:LLM_WORKER, PIPELINE:RUNNER, DIAGNOSTICS:DOCTOR, SUMMARY:JOB, ADAPTER:LLM_ACCOUNTS, VOICE:JOB_SAMPLES
 def run_pipeline_task(queue, mode: str, kwargs: dict) -> None:
     _ensure_std_streams()
     from diarrhizer.pipeline.runner import run_pipeline
@@ -114,6 +115,20 @@ def run_doctor_task(queue) -> None:
     from diarrhizer.diagnostics import doctor
 
     queue.put(("checks", doctor.run_all_checks()))
+
+
+def run_voice_task(queue, job_dir: str, speakers: list[str]) -> None:
+    _ensure_std_streams()
+    from pathlib import Path
+
+    from diarrhizer.voice_profiles import collect_voice_embeddings
+
+    try:
+        embeddings = collect_voice_embeddings(Path(job_dir), speakers)
+    except Exception as exc:
+        queue.put(("failed", type(exc).__name__, str(exc)))
+    else:
+        queue.put(("finished", embeddings))
 
 
 # run_summary_task / run_provider_check_task: a model call can take minutes, and a subscription CLI starts

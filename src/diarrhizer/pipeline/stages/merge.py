@@ -8,12 +8,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from diarrhizer.artifacts import SCHEMA_VERSION, provenance
 from diarrhizer.export.speakers import normalize_speaker_id
 from diarrhizer.export.turns import TURN_GAP_SECONDS
 from diarrhizer.pipeline.cache import config_mismatch, is_stale
+from diarrhizer.pipeline.channels import (
+    CHANNEL_DEFAULTS,
+    channel_settings,
+    channel_tracks,
+    remote_label_map,
+    require_channel_transcript,
+)
+from diarrhizer.pipeline.voice_review import apply_verified_voices
 from diarrhizer.utils import read_json, write_json_atomic
-from diarrhizer.artifacts import SCHEMA_VERSION, provenance
-from diarrhizer.pipeline.channels import channel_settings, require_channel_transcript, CHANNEL_DEFAULTS, channel_tracks
 
 if TYPE_CHECKING:
     from diarrhizer.pipeline.runner import JobContext
@@ -38,12 +45,15 @@ logger = logging.getLogger(__name__)
 #   Me-others merges each channel independently, reserves Speaker_00 for the local voice and offsets
 #   other speaker IDs; stable chronological sorting retains overlapping turns on the original timeline.
 #   Channel cache_version=3 rebuilds phrases that used to span replies from the other source.
+#   Map name proposals and manual review intervals using the same remote offset as the words.
+#   Merge with the pre-verification intervals first. Apply late corrections only to aligned
+#   words, keeping listening hints even where ASR could not align the reply to a word.
 # @inputs: artifacts/asr/transcript.json (required), artifacts/diar/diarization.json (optional)
 # @outputs: artifacts/merged/segments.json
 # @sideEffects: Reads JSON files, writes merged segments to disk,
 #   logs progress and alignment warning counts (INFO/WARNING, extra={"stage": "merge"})
 # @errors: FileNotFoundError if transcript.json is missing; ValueError for unusable ASR timing
-# @see: STAGE:TRANSCRIBE, STAGE:DIARIZE, MERGE:ASSIGN_SPEAKERS, MERGE:SPEAKER_TURNS
+# @see: STAGE:TRANSCRIBE, STAGE:DIARIZE, MERGE:ASSIGN_SPEAKERS, MERGE:SPEAKER_TURNS, DIARIZE:VOICE_SUGGESTIONS
 class MergeStage:
     """Stage for merging ASR transcripts with speaker diarization."""
 
@@ -133,9 +143,10 @@ class MergeStage:
                 raise ValueError("Channel transcript cannot be merged as mixed audio; rerun transcribe")
             merged_segments = assign_speakers(
                 transcript_segments=transcript_segments, transcript_words=transcript_words,
-                diar_segments=diar_segments, min_turn_duration=min_turn_duration,
+                diar_segments=_baseline_turns(diar_segments), min_turn_duration=min_turn_duration,
             )
 
+        merged_segments, proposals = _voice_proposals(diar_data, diar_segments, merged_segments, job.config)
         end_time = datetime.now()
         duration = (end_time - start_time).total_seconds()
 
@@ -148,6 +159,7 @@ class MergeStage:
             "num_segments": len(merged_segments),
             "metadata": {
                 **channel_settings(job.config),
+                **({"voice_suggestions": proposals} if proposals else {}),
                 "cache_version": self._cache_version(job),
                 "input_transcript": str(transcript_input),
                 "input_diarization": str(diar_input),
@@ -245,6 +257,52 @@ class MergeStage:
 # [SEMANTIC-END] STAGE:MERGE
 
 
+# [SEMANTIC-BEGIN] MERGE:VOICE_PROPOSALS
+# @purpose: Keep audio corrections local to checked words, including on separated sources
+# @description: Restore each pre-verification turn once before normal speaker assignment.
+#   Translate source and target labels together. Only aligned corrections can add a label.
+# @inputs: diarization, merged baseline and channel configuration
+# @outputs: original audio turns or corrected words, label proposals and pending reviews
+# @see: DIARIZE:GUARD, VOICE:VERIFIED, MERGE:ASSIGN_SPEAKERS
+def _baseline_turns(segments: list[dict]) -> list[dict]:
+    return [s.get("voice_base", s) for s in segments if s.get("voice_base", s) is not None]
+
+
+def _voice_proposals(diar_data: dict, diar_segments: list[dict], merged: list[dict], config) -> tuple[list, dict]:
+    metadata = diar_data.get("metadata") or {}
+    refinement = metadata.get("voice_refinement") if isinstance(metadata, dict) else None
+    if not isinstance(refinement, dict) or refinement.get("status") != "complete":
+        return merged, {}
+    key = refinement.get("reference_key")
+    matches = refinement.get("matches", {})
+    review = refinement.get("review", [])
+    review = ([r for r in review if isinstance(r, dict) and isinstance(r.get("speaker"), str)]
+              if isinstance(review, list) else [])
+    if not isinstance(key, str) or not isinstance(matches, dict) or not (matches or review):
+        return merged, {}
+    verified = refinement.get("verified", [])
+    verified = [r for r in verified if isinstance(r, dict) and isinstance(r.get("speaker"), str)
+                and isinstance(r.get("target"), str) and r["target"] in matches
+                and all(type(r.get(k)) in (int, float) and math.isfinite(r[k]) for k in ("start", "end"))
+                and 0 <= r["start"] < r["end"]] if isinstance(verified, list) else []
+    if config.channel_mode == "me-others":
+        labels = remote_label_map(diar_segments)
+        matches = {labels[label]: match for label, match in matches.items() if label in labels}
+        remote = "right" if config.my_channel == "left" else "left"
+        review = [{**r, "speaker": labels[r["speaker"]], "channel": remote}
+                  for r in review if r["speaker"] in labels]
+        verified = [{**r, "speaker": labels[r["speaker"]], "target": labels[r["target"]], "channel": remote}
+                    for r in verified if r["speaker"] in labels and r["target"] in labels]
+    if verified:
+        merged, verified = apply_verified_voices(merged, verified, review)
+    present = {segment["speaker_id"] for segment in merged}
+    return merged, {"reference_key": key,
+                    "matches": {label: match for label, match in matches.items() if label in present},
+                    **({"verified": verified} if verified else {}),
+                    **({"review": review} if review else {})}
+# [SEMANTIC-END] MERGE:VOICE_PROPOSALS
+
+
 # [SEMANTIC-BEGIN] MERGE:CHANNEL_TURNS
 # @purpose: Join independent local/remote transcripts without losing simultaneous speech
 # @description: Existing text-preserving alignment runs separately for each channel. Local speech is
@@ -264,15 +322,13 @@ def merge_channels(transcript: dict, diar_segments: list[dict], config) -> list[
     if (transcript["metadata"].get("channel_source", "stereo") != config.channel_source
             or any(channels[channel].get("source_track") != track for channel, track in tracks.items())):
         raise ValueError("Transcript sources differ from this run; rerun the transcribe stage")
-    remote_labels = sorted({normalize_speaker_id(seg.get("speaker", "Speaker_00"))
-                            for seg in diar_segments})
-    mapping = {label: f"Speaker_{i + 1:02d}" for i, label in enumerate(remote_labels)}
+    mapping = remote_label_map(diar_segments)
     channel_turns = {}
     for channel, result in channels.items():
         local = channel == config.my_channel
         turns = assign_speakers(
             result.get("segments", []), result.get("words", []),
-            [] if local or config.one_on_one else diar_segments,
+            [] if local or config.one_on_one else _baseline_turns(diar_segments),
             min_turn_duration=config.min_turn_duration,
         )
         for turn in turns:

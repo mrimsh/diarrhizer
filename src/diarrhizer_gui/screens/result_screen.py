@@ -47,21 +47,52 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from diarrhizer.artifacts import job_write_lock
 from diarrhizer.audio_formats import find_job_audio
 from diarrhizer.export.plain_transcript import format_plain_transcript
 from diarrhizer.export.speakers import normalize_speaker_id
-from diarrhizer.export.turns import format_timestamp, format_turn_line, group_turns, speaking_time
+from diarrhizer.export.turns import (
+    format_timestamp,
+    format_turn_line,
+    group_turns,
+    speaking_time,
+)
+from diarrhizer.pipeline.settings import read_job_settings, read_object
+from diarrhizer.pipeline.voice_refinement import (
+    read_refined_voice_suggestions,
+    read_voice_reviews,
+)
+from diarrhizer.pipeline.voice_review import confirm_voice_review, pending_voice_reviews
+from diarrhizer.projects import (
+    change_participant,
+    export_path,
+    participants,
+    resolve_input,
+)
+from diarrhizer.transcript import (
+    exports_current,
+    load_transcript,
+    resolve_conflict,
+    save_revision,
+)
+from diarrhizer.transcript import speaker_id as segment_speaker
 from diarrhizer.utils import write_json_atomic
-from diarrhizer.artifacts import job_write_lock
-from diarrhizer.pipeline.settings import read_object, read_job_settings
-from diarrhizer.transcript import exports_current, load_transcript, resolve_conflict, save_revision
-from diarrhizer.projects import export_path, job_context, participants, change_participant, resolve_input
+from diarrhizer.voice_profiles import (
+    read_voice_profiles,
+    save_voice_sample,
+    suggest_voice_names,
+    voice_job_revision,
+    voice_profile_scope,
+)
+from diarrhizer_gui.child_process import ChildProcess
+from diarrhizer_gui.child_tasks import run_voice_task
 from diarrhizer_gui.job_queue import QueuedRun
 from diarrhizer_gui.job_scan import rediarize_plan
-from diarrhizer_gui.screens.new_job_screen import hf_token_present
 from diarrhizer_gui.screens.chat_dialog import ChatDialog
+from diarrhizer_gui.screens.new_job_screen import hf_token_present
 from diarrhizer_gui.screens.summary_dialog import SummaryDialog
 from diarrhizer_gui.screens.transcript_editor import TranscriptEditor
+from diarrhizer_gui.screens.voice_review_dialog import VoiceReviewDialog
 
 SPEAKER_COLORS = [
     "#a85520", "#2c6fbb", "#2f7d52", "#8e44ad", "#c0392b", "#16808a", "#7a6a1f", "#d35400",
@@ -246,6 +277,13 @@ class RediarizeDialog(QDialog):
 #   When the job omits its playback mix, the combined player is disabled; voice files remain separate.
 #   An unopened result has no dirty state; saves hold the per-job OS write lock through re-export.
 #   Team-scoped suggestions are explicit roster entries; typing/saving a speaker alone never enrolls a name.
+#   Voice enrollment is explicit. A child selects continuous solo speech from saved audio. Suggested names
+#   only fill the draft on acceptance, and the standard name save updates the job and exports.
+#   A fresh merged result offers names found during profile-assisted diarization in the same editor.
+#   Interval hints have a separate listening dialog. Confirming one changes only its aligned words
+#   in the manual revision. Recheck the team, transcript and names under the job lock before saving.
+#   Label-wide proposals remain available only for speakers with unchanged source turns.
+#   Voice results are discarded when the result, its source artifacts, or its team changes.
 #   Moving a job refreshes suggestions from its new team while preserving unsaved job-specific names.
 #   Me-others results label model-free separation and offer recalculation only for the remote channel.
 #   Track-separated jobs display the actual selected audio-track numbers rather than internal L/R slots.
@@ -255,9 +293,9 @@ class RediarizeDialog(QDialog):
 #   Diarization requests only enqueue work; the runner backs up names when the stage actually starts.
 # @inputs: job artifacts and user edits
 # @outputs: rendered transcript, saved mapping and exports, queued run requests
-# @sideEffects: Reads job files; explicit actions save names or a manual revision and regenerate exports
+# @sideEffects: Reads job files; explicit actions save names, a manual revision or team voice profiles
 # @errors: Disk/schema failures are reported in the screen or a dialog
-# @see: CONFIG:RESUME, GUI:REEXPORT, GUI:JOB_PLANS, GUI:MAIN_WINDOW
+# @see: CONFIG:RESUME, GUI:REEXPORT, GUI:JOB_PLANS, VOICE:PROFILES, DIARIZE:VOICE_SUGGESTIONS, GUI:VOICE_REVIEW
 class ResultScreen(QWidget):
     back_requested = Signal()
     runs_requested = Signal(list)  # [QueuedRun]
@@ -272,6 +310,11 @@ class ResultScreen(QWidget):
         self._meta: dict = {}
         self._speaker_fields: dict = {}
         self._has_diarization = False
+        self._voice_worker: Optional[ChildProcess] = None
+        self._voice_matches: dict = {}
+        self._voice_match_buttons: dict = {}
+        self._voice_match_revision: tuple | None = None
+        self._voice_reviews = []
         self._matches: list = []
         self._match_index = -1
 
@@ -349,11 +392,21 @@ class ResultScreen(QWidget):
         self._save_button.clicked.connect(self._save_names)
         self._rediarize_button = QPushButton("Пересчитать спикеров…")
         self._rediarize_button.clicked.connect(self._rediarize)
+        self._voice_button = QPushButton("Предложить имена")
+        self._voice_button.setToolTip("Сравнить голоса с профилями этой команды. Профиль можно сохранить через «Имена ▾».")
+        self._voice_button.setEnabled(False)
+        self._voice_button.clicked.connect(self._voice_action)
+        self._review_button = QPushButton()
+        self._review_button.hide()
+        self._review_button.setToolTip("Прослушать сомнительные совпадения. Каждую реплику нужно подтвердить отдельно.")
+        self._review_button.clicked.connect(self._review_voice)
         self._status_label = QLabel()
         self._status_label.setWordWrap(True)
         actions_row = QHBoxLayout()
         actions_row.addWidget(self._save_button)
         actions_row.addWidget(self._rediarize_button)
+        actions_row.addWidget(self._voice_button)
+        actions_row.addWidget(self._review_button)
         actions_row.addWidget(self._status_label, stretch=1)
 
         # --- search / copy ---
@@ -414,7 +467,7 @@ class ResultScreen(QWidget):
         self._editor.play_requested.connect(self._play_from)
         self._editor.hide()
         self._view_controls = (speakers_title, self._speakers_scroll, self._speakers_hint,
-                               self._save_button, self._rediarize_button, self._edit_button,
+                               self._save_button, self._rediarize_button, self._voice_button, self._edit_button,
                                self._search_bar, self._transcript)
 
         # --- player ---
@@ -464,6 +517,10 @@ class ResultScreen(QWidget):
         return True
 
     def _load_job(self, job_dir: Path) -> None:
+        self._cancel_voice_work()
+        self._voice_reviews.clear()
+        self._voice_matches.clear()
+        self._voice_match_revision = None
         self._render_timer.stop()
         self._set_editing(False)
         self._job_dir = job_dir
@@ -500,9 +557,9 @@ class ResultScreen(QWidget):
             "Пересчитать спикеров…" if self._has_diarization else "Разделить по спикерам…"
         )
         self._rediarize_button.setToolTip(
-            "Заново выполнить диаризацию с другим числом спикеров, не распознавая текст заново"
+            "Заново разделить спикеров с учётом голосовых профилей команды по готовому распознаванию"
             if self._has_diarization
-            else "Добавить разделение по спикерам к заданию «Только распознавание»"
+            else "Добавить разделение по спикерам с учётом голосовых профилей команды"
         )
         self._rediarize_button.setEnabled((job_dir / "asr" / "transcript.json").exists())
         conflict = self._version is not None and self._version.conflict
@@ -513,6 +570,8 @@ class ResultScreen(QWidget):
         self._chat_button.setEnabled(self._summary_button.isEnabled())
 
         self._rebuild_speaker_panel()
+        self._load_refined_voice_matches()
+        self._load_voice_reviews()
         self._render_transcript()
         self._update_save_state()
         self._load_audio()
@@ -571,8 +630,8 @@ class ResultScreen(QWidget):
                 widget.deleteLater()
         self._speaker_fields = {}
         self._roster_buttons = {}
-        project, team = job_context(self._job_dir)
-        self._roster_dir = team or project or self._job_dir.parent
+        self._voice_match_buttons = {}
+        self._roster_dir = voice_profile_scope(self._job_dir)
         try:
             known = participants(self._roster_dir)
         except (OSError, ValueError) as exc:
@@ -600,6 +659,11 @@ class ResultScreen(QWidget):
             menu = QMenu(names)
             names.setMenu(menu)
             menu.aboutToShow.connect(lambda m=menu, f=field: self._roster_menu(m, f))
+            match = QPushButton()
+            match.setMaximumWidth(185)
+            match.clicked.connect(lambda checked=False, sid=speaker_id: self._accept_voice_name(sid))
+            match.hide()
+            self._voice_match_buttons[speaker_id] = match
             add = QPushButton("Добавить в команду")
             add.setToolTip("Сохранить имя для следующих созвонов этой команды; само назначение имени этого не делает")
             add.setEnabled(bool(field.text().strip()) and field.text().strip() not in known)
@@ -618,7 +682,9 @@ class ResultScreen(QWidget):
             self._speakers_grid.addWidget(stats, row, 3)
             self._speakers_grid.addWidget(names, row, 4)
             self._speakers_grid.addWidget(add, row, 5)
+            self._speakers_grid.addWidget(match, row, 6)
         self._speakers_grid.setColumnStretch(2, 1)
+        self._update_voice_controls()
 
     @staticmethod
     def _set_completer(field, known):
@@ -640,6 +706,14 @@ class ResultScreen(QWidget):
             menu.addAction(name, lambda checked=False, n=name: field.setText(n))
         if not known:
             menu.addAction("Сохранённых имён пока нет").setEnabled(False)
+        if self._has_diarization:
+            speaker = next(sid for sid, candidate in self._speaker_fields.items() if candidate is field)
+            menu.addSeparator()
+            enroll = menu.addAction(
+                "Сохранить голос в профиль",
+                lambda checked=False: self._start_voice_work((speaker, field.text().strip())),
+            )
+            enroll.setEnabled(bool(field.text().strip()) and self._voice_worker is None)
         remove = menu.addMenu("Удалить имя из команды")
         for name in known:
             remove.addAction(name, lambda checked=False, n=name: self._change_roster(n, remove=True))
@@ -647,6 +721,11 @@ class ResultScreen(QWidget):
 
     def _change_roster(self, name, remove=False):
         try:
+            if remove and name in read_voice_profiles(self._roster_dir):
+                reply = QMessageBox.question(self, "Удаление участника",
+                                             f"Удалить из команды имя «{name}» и его голосовой профиль?")
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
             change_participant(self._roster_dir, name, remove=remove)
         except (OSError, ValueError, RuntimeError) as exc:
             self._set_status(str(exc), "#b23b35")
@@ -657,8 +736,12 @@ class ResultScreen(QWidget):
         """Refresh destination-team suggestions after a job move without rebuilding its editor."""
         if self._job_dir is None:
             return
-        project, team = job_context(self._job_dir)
-        self._roster_dir = team or project or self._job_dir.parent
+        self._cancel_voice_work()
+        self._voice_matches.clear()
+        self._voice_match_revision = None
+        self._update_voice_controls()
+        self._roster_dir = voice_profile_scope(self._job_dir)
+        self._load_voice_reviews()
         identity = read_object(self._job_dir / "job.json")
         if identity:
             self._title_label.setText(identity["title"])
@@ -668,6 +751,197 @@ class ResultScreen(QWidget):
         for sid, field in self._speaker_fields.items():
             self._set_completer(field, known)
             self._roster_buttons[sid].setEnabled(bool(field.text().strip()) and field.text().strip() not in known)
+
+    def _load_refined_voice_matches(self) -> None:
+        if not self._speaker_fields or self._version is None:
+            return
+        try:
+            revision = voice_job_revision(self._job_dir)
+            matches = read_refined_voice_suggestions(self._job_dir)
+            if voice_job_revision(self._job_dir) != revision:
+                return
+        except (OSError, ValueError, OverflowError):
+            return
+        if self._version.manual is not None:
+            matches = {sid: match for sid, match in matches.items()
+                       if [s for s in self._version.source if segment_speaker(s) == sid]
+                       == [s for s in self._segments if segment_speaker(s) == sid]}
+        self._voice_matches = {speaker: match for speaker, match in matches.items()
+                               if speaker in self._speaker_fields and speaker not in self._names}
+        self._voice_match_revision = revision
+        self._update_voice_controls()
+
+    def _load_voice_reviews(self) -> None:
+        self._voice_reviews = []
+        if self._version and self._segments:
+            try:
+                hints = [h for h in read_voice_reviews(self._job_dir) if self._names.get(h["speaker"]) != h["name"]]
+                self._voice_reviews = pending_voice_reviews(self._version, hints)
+            except (OSError, ValueError, OverflowError):
+                pass
+        self._review_button.setText(f"Проверить реплики ({len(self._voice_reviews)})")
+        self._review_button.setVisible(bool(self._voice_reviews) and self._editor.isHidden())
+
+    def _review_voice(self) -> None:
+        if not self._names_settled("проверка реплик"):
+            return
+        self._load_voice_reviews()
+        if not self._voice_reviews:
+            self._set_status("Подсказки больше не актуальны. Пересчитайте спикеров.", "#a66a00")
+            return
+        job = self._job_dir
+        dialog = VoiceReviewDialog(self, self._voice_reviews, not self._player_bar.isHidden())
+        dialog.play_requested.connect(self._play_from)
+        if dialog.exec() != QDialog.DialogCode.Accepted or job != self._job_dir:
+            return
+        review = dialog.current
+        if dialog.edit_requested:
+            self._start_edit()
+            if not self._editor.isHidden() and review.row is not None:
+                self._editor.table.setCurrentCell(review.row, 3)
+            return
+        saved = False
+        try:
+            with job_write_lock(job):
+                if (load_transcript(job) != self._version or read_job_settings(job)["speakers"] != self._job_names
+                        or review.hint not in read_voice_reviews(job)):
+                    raise ValueError("Задание или профили изменились. Откройте результат заново.")
+                segments, names = confirm_voice_review(self._version, review, dialog.name.text(), self._job_names)
+                save_revision(job, self._version, segments)
+                saved = True
+                reexport(job, names)
+        except (OSError, ValueError, RuntimeError) as exc:
+            if saved:
+                self._load_job(job)
+            message = f"Ручная версия сохранена. Проверьте имя и обновите экспорт.\n{exc}" if saved else str(exc)
+            QMessageBox.warning(self, "Проверка реплики", message)
+            return
+        self._load_job(job)
+        self._set_status("Реплика подтверждена. Ручная версия и экспорты обновлены.", "#2f7d52")
+
+    def _update_voice_controls(self) -> None:
+        running = self._voice_worker is not None
+        self._review_button.setEnabled(not running)
+        self._voice_button.setText("Отменить анализ голосов" if running else "Предложить имена")
+        self._voice_button.setEnabled(self._has_diarization and bool(self._speaker_fields))
+        for speaker, button in self._voice_match_buttons.items():
+            match = self._voice_matches.get(speaker)
+            if match:
+                name = match["name"]
+                label = button.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 135)
+                button.setText("✓ " + label.replace("&", "&&"))
+                button.setToolTip(f"Подставить «{name}». Сходство голосов {match['score']:.2f}.")
+                button.setAccessibleName(f"Подставить имя {name} для {speaker}")
+            button.setVisible(match is not None)
+
+    def _voice_action(self) -> None:
+        if self._voice_worker is not None:
+            self._cancel_voice_work()
+            self._set_status("Анализ голосов отменён.", "#565c6b")
+        else:
+            self._start_voice_work()
+
+    def _cancel_voice_work(self) -> None:
+        if self._voice_worker is not None:
+            worker = self._voice_worker
+            self._voice_worker = None
+            worker.kill()
+            self._update_voice_controls()
+
+    def _start_voice_work(self, enrollment: tuple[str, str] | None = None) -> None:
+        job = self._job_dir
+        if job is None or not self._has_diarization or self._voice_worker is not None:
+            return
+        scope = self._roster_dir
+        try:
+            if enrollment is None and not read_voice_profiles(scope):
+                self._set_status(
+                    "В команде пока нет голосовых профилей. Введите имя спикера и выберите "
+                    "«Сохранить голос в профиль» в меню «Имена».",
+                    "#565c6b",
+                )
+                return
+            revision = voice_job_revision(job)
+        except (OSError, ValueError) as exc:
+            self._set_status(str(exc), "#b23b35")
+            return
+        speakers = [enrollment[0]] if enrollment else list(self._speaker_fields)
+        replies = []
+        worker = ChildProcess(run_voice_task, (str(job), speakers), self)
+        worker.message.connect(replies.append)
+        worker.exited.connect(lambda code: self._voice_finished(worker, code, replies, job, scope, revision, enrollment))
+        self._voice_worker = worker
+        if enrollment is None:
+            self._voice_matches.clear()
+            self._voice_match_revision = None
+        self._update_voice_controls()
+        self._set_status("Анализируем голосовые образцы…", "#565c6b")
+        try:
+            worker.start()
+        except (OSError, RuntimeError) as exc:
+            self._voice_worker = None
+            worker.deleteLater()
+            self._update_voice_controls()
+            self._set_status(f"Не удалось запустить анализ голоса: {exc}", "#b23b35")
+
+    def _voice_finished(self, worker, code, replies, job, scope, revision, enrollment) -> None:
+        worker.deleteLater()
+        if self._voice_worker is not worker:
+            return
+        self._voice_worker = None
+        self._update_voice_controls()
+        if (job, scope) != (self._job_dir, self._roster_dir):
+            return
+        try:
+            if revision != voice_job_revision(job):
+                self._set_status("Задание изменилось. Откройте результат заново и повторите анализ.", "#a66a00")
+                return
+            if not replies or replies[-1][0] != "finished":
+                error = replies[-1][2] if replies else f"Процесс анализа голоса завершился с кодом {code}."
+                self._set_status(error, "#b23b35")
+                return
+            embeddings = replies[-1][1]
+            if not embeddings:
+                self._set_status("Не найдено трёх секунд непрерывной речи без наложения голосов. "
+                                 "Попробуйте другой звонок.", "#a66a00")
+                return
+            if enrollment:
+                speaker, name = enrollment
+                with job_write_lock(job):
+                    if revision != voice_job_revision(job):
+                        raise ValueError("Задание изменилось. Откройте результат заново и повторите анализ.")
+                    save_voice_sample(scope, job, speaker, name, embeddings[speaker])
+                self.refresh_team()
+                self._set_status(f"Голосовой профиль «{name}» сохранён.", "#2f7d52")
+            else:
+                self._voice_matches = suggest_voice_names(embeddings, read_voice_profiles(scope))
+                self._voice_match_revision = revision
+                self._update_voice_controls()
+                self._set_status(
+                    "Нажмите на предложенное имя рядом со спикером, затем проверьте и сохраните имена."
+                    if self._voice_matches else "Уверенных совпадений с голосовыми профилями нет.",
+                    "#565c6b",
+                )
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._set_status(str(exc), "#b23b35")
+
+    def _accept_voice_name(self, speaker: str) -> None:
+        match = self._voice_matches.get(speaker)
+        if match is None or self._job_dir is None:
+            return
+        try:
+            if self._voice_match_revision != voice_job_revision(self._job_dir):
+                self._voice_matches.clear()
+                self._update_voice_controls()
+                self._set_status("Задание изменилось. Откройте результат заново и повторите анализ.", "#a66a00")
+                return
+        except OSError as exc:
+            self._set_status(str(exc), "#b23b35")
+            return
+        self._voice_matches.pop(speaker)
+        self._speaker_fields[speaker].setText(match["name"])
+        self._update_voice_controls()
+        self._set_status("Имя подставлено. Его можно исправить перед сохранением.", "#565c6b")
 
     def _current_names(self) -> dict:
         return {
@@ -753,9 +1027,12 @@ class ResultScreen(QWidget):
     # --- saving / re-running ---------------------------------------------------------
 
     def _set_editing(self, enabled: bool) -> None:
+        if enabled:
+            self._cancel_voice_work()
         for widget in self._view_controls:
             widget.setVisible(not enabled)
         self._editor.setVisible(enabled)
+        self._review_button.setVisible(not enabled and bool(self._voice_reviews))
         self._retry_button.setVisible(not enabled and self._export_pending)
         if enabled:
             self._summary_button.setEnabled(False)
@@ -885,6 +1162,7 @@ class ResultScreen(QWidget):
             return
         self._names = names
         self._job_names = all_names
+        self._load_voice_reviews()
         self._export_pending = False
         self._retry_button.hide()
         self._summary_button.setEnabled(True)
@@ -1139,6 +1417,8 @@ class ResultScreen(QWidget):
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
+        if not event.spontaneous():
+            self._cancel_voice_work()
         if self._player is None:
             return
         if event.spontaneous():

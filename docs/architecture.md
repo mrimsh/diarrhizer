@@ -1,6 +1,6 @@
 # Architecture
 
-Current source version: **2.20**, shared by the CLI, desktop GUI and Windows launcher.
+Current source version: **2.21**, shared by the CLI, desktop GUI and Windows launcher.
 The [2.x roadmap](roadmap.md) describes the direction toward autonomous call logging, a separate
 call agent and optional integration skills; those capabilities remain planned.
 
@@ -169,6 +169,11 @@ files into this tree is rejected. MainWindow's existing file-import drop remains
 
 Speaker assignments (`speakers.json`) remain per-job. Explicit Add/Remove actions edit only the current
 team/root roster. Typing a new speaker name and exporting it never implicitly changes that roster.
+
+Explicit voice enrollment adds the participant and their WeSpeaker reference to the same scope marker
+under `voice_profiles`. Each name retains up to eight references tied to the checkpoint revision.
+Saving the same source recording and speaker label again replaces its reference. Removing the participant
+also removes their voice references in the same scope write.
 
 ### Job
 
@@ -360,6 +365,115 @@ An empty `speakers.json` prevents an interrupted run from restoring names from a
 retries preserve the nonempty backup. Explicit name overrides are persisted when export is reached.
 GUI load/reload/close resolves dirty name edits before replacing the screen state. JSON/schema and
 filesystem failures are shown in the relevant screen/dialog; failed name saves retain edits for retry.
+
+### Voice identification from finished jobs
+
+The Result screen requests voice analysis through its existing child-process boundary. `VOICE:JOB_SAMPLES`
+uses solo diarization spans for automatic results. For split jobs the remote label mapping is shared
+with merge, including noncontiguous raw IDs. Each source uses its own audio. Manual assignments are
+intersected with the diarizer's solo regions. The isolated local voice and model-free one-on-one mode
+use their transcript intervals. Overlapping speech on a different physical channel is harmless.
+
+FFmpeg decodes 16 kHz excerpts of at most eight seconds into memory. `VOICE:CLEAN_SAMPLE` measures
+20 ms frame power, trims quiet edges, and separates runs at 300 ms of silence. The floor is the
+higher of −66 dBFS and 32 dB below the 90th percentile. The longest eligible run must last at
+least three seconds and have at least 60% active frames. Enrollment tries up to 15 candidates to get
+five usable samples and averages their normalized vectors. The pinned WeSpeaker checkpoint runs on CPU and
+the recording and vectors stay local. The child returns embeddings to the Result screen, which handles
+profile and job writes after user actions.
+
+`VOICE:MATCH_NAMES` scores each speaker against references in the current team or results root. A suggestion
+needs a cosine similarity of at least 0.65 and a gap of at least 0.08 over the next name when there is one.
+The GUI checks that the job still has the same result artifacts when presenting and applying a suggestion.
+Acceptance fills the existing name field. **Сохранить имена** persists the corrected mapping and exports.
+
+The diarize stage also runs `DIARIZE:VOICE_PROFILES` when compatible team references are available.
+It scores solo windows from the same source used by pyannote. The first pass collects strict matches
+in windows of at least one second. Three seconds of strict matches establish a name within a label.
+Competing known profiles or a known profile alongside at least two seconds of weak matches can split that label.
+Uncovered and unfamiliar intervals keep the original label. If inputs are split by channel, the
+refinement uses the diarized remote source. Model-free one-on-one continues to use channel identity.
+On inference failure the stage publishes the baseline with a warning and can retry the refinement.
+
+`DIARIZE:CALL_VOICES` pools the same strict matches both per label and across the call. Each mean
+requires at least two windows totaling three seconds. All means are fixed before recovery, so later
+examples can support earlier replies. A strict reply below the three-second total for its own label
+is compared with a call mean that excludes that reply. The algorithm reuses the original embeddings.
+
+`DIARIZE:SHORT_TURNS` checks missed replies against the label first, then the whole call.
+For a reply from one to under three seconds the enrolled profile and the mean must agree, scoring
+at least 0.57 and 0.60 respectively. The mean must score at least 0.65 when only one candidate mean
+exists or the voice lacks three seconds of strict evidence in the label. From 0.65 to under one
+second both floors are 0.65. Both comparisons require a lead of 0.12 over any runner-up.
+Call-wide recovery can split out an individual reply. It never supplies evidence for another match
+or extends a match into adjacent ambiguous speech. Saved profiles stay unchanged. Suggestions use
+the minimum strict score for locally established names and the minimum recovered profile score
+for names proposed only through the call-wide check.
+
+`DIARIZE:RECHECK` examines remaining misses of at least one second in a label with a single
+confirmed identity and at least three strict examples. The saved references and frozen call means
+must agree with that identity, each winning by at least 0.12 when another candidate exists.
+
+- From three seconds, require 0.57 against the profile and 0.65 against both means and each
+  of at least three individual strict examples from the label.
+- Below three seconds, require 0.50 against the profile and 0.60 against both means. Encode the
+  central 80% of the decoded PCM only if a second remains. This center needs the same winner and
+  margin, a profile score of at least 0.50 and both means at 0.65 or higher. Require either 0.57
+  against the profile in the center or 0.65 against both means on the complete reply.
+
+`DIARIZE:NEIGHBOR` only produces listening hints for remaining one-to-three-second misses.
+Both immediate neighbors must be strict matches of the same confirmed speaker in the same label,
+with gaps of at most three seconds and no intervening overlap or other label. Require the same
+winner and margins, at least 0.50 against the profile and both means, and at least 0.60 against
+either the profile or both means. Hints never contribute to splits, votes or label-wide names.
+Within one continuous turn, interpolation can still locate a change between **different** voices.
+
+`DIARIZE:STABILITY` checks remaining solo windows of at least one second, excluding strict
+matches, already allocated intervals and neighbor hints. It fixes one candidate from the saved
+profiles and uses the original strict examples throughout. Each automatic test requires a lead
+of 0.12 against competing profiles and means. The two means are the label and call means.
+
+- If the window contains at least 300 ms of silence, including at the edges, require 0.40
+  against the profile and 0.60 against both means. `VOICE:EXCERPT` keeps the longest usable
+  continuous run of at least one second. Both that run and its central second need 0.57 against
+  the profile and 0.65 against both means. The run must also match three strict label examples
+  at 0.65. Only the run can be reassigned. Separate runs are never concatenated.
+- Otherwise a reply under three seconds needs 0.50 against the profile and 0.65 against
+  the call mean and the candidate's label mean when available. Require 0.65 against three
+  call examples and the mean of each chronological half of the examples. A second route
+  requires both means and two label examples at 0.65, plus 0.50 against the profile and
+  0.60 against both means on the middle 90%.
+- Without a long pause, another option at any length requires agreement of the full window,
+  middle 90% and middle 80%. All three need 0.55 against the profile and 0.60 against both
+  means. At least one profile score must reach 0.57. Each view must retain a second of audio.
+
+Repeat the acoustic decision after trimming 20 ms from the left, right, both, then 40 ms
+from both. All four must support the same person. When isolating speech, each run must overlap
+the original selection by at least one second. Failed repeats become `boundary` hints.
+An `acoustic` hint requires 0.50 against the profile (lead 0.08), 0.55 against both means
+(lead 0.12) and three label examples at 0.50. Also require either a profile score of 0.55
+with all leads at 0.20 or agreement on the middle 90% at 0.50/0.55 with leads of 0.12.
+
+`DIARIZE:GUARD` stores the pre-check turn in `voice_base` on its first piece and null on
+subsequent pieces. `MERGE:VOICE_PROPOSALS` restores this timeline for normal phrase alignment
+and preserves existing remote speaker numbers. `VOICE:VERIFIED` then applies each new interval
+only to a single unambiguous range of timed words on the original speaker and channel.
+Require an exact token sequence, ordered valid timestamps, no alignment warning and at least
+half of each selected word inside the interval with its midpoint in `[start, end)`.
+Only applied ranges reach `voice_suggestions.verified`. An unsafe range keeps its previous
+speaker and becomes an `alignment` hint.
+
+The optional `voice_refinement.review` list becomes `voice_suggestions.review` with merged IDs
+and the remote channel in separated mode. `GUI:VOICE_REVIEW` explains each hint and applies
+the same word checks. A confirmation reuses a saved speaker on the same source
+or creates an unused ID, writes a manual revision and refreshes exports. The screen checks
+the current transcript, job names and profile references again under the job lock. Unaligned
+phrases can be opened in the manual editor. Dismissing a hint leaves all artifacts untouched.
+
+Diarization records a digest of its compatible references and the refinement version for cache checks.
+Merge stores name suggestions for the actual speaker IDs it assigned to transcript words. The Result
+screen offers these suggestions for confirmation when the team reference set still matches. Profile
+changes can invalidate diarization when that stage is in the requested run range.
 
 ### Merged JSON example
 

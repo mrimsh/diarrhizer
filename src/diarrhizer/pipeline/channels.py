@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from diarrhizer.audio_formats import find_job_audio
+from diarrhizer.export.speakers import normalize_speaker_id
 
 TRACK_DEFAULTS = {"channel_source": "stereo", "my_track": 1, "others_track": 2, "mix_track": 0}
 CHANNEL_DEFAULTS = {"channel_mode": "mixed", "my_channel": "left", "one_on_one": False, **TRACK_DEFAULTS}
@@ -15,11 +16,13 @@ CHANNEL_DEFAULTS = {"channel_mode": "mixed", "my_channel": "left", "one_on_one":
 #   Combined ASR retains both channel originals, per-channel provenance and remapped flat word ownership.
 #   Track mode uses one-based audio-stream ordinals. L/R artifact names remain internal slots;
 #   source_track identifies the actual stream. Mix track 0 builds playback from the selected voices.
+#   Merge and enrollment use the same remote IDs, including the source of a verified split
+#   for uncertain words. Speaker_00 remains reserved for the local voice.
 # @inputs: pipeline config, job directory, optional recorded metadata
 # @outputs: validated settings, channel paths, default names and combined ASR view
 # @sideEffects: Filesystem stat/glob through find_job_audio
 # @errors: ValueError for invalid channel options; FileNotFoundError for missing channel audio
-# @see: CONFIG:PIPELINE, STAGE:TRANSCRIBE, STAGE:DIARIZE, STAGE:MERGE
+# @see: CONFIG:PIPELINE, STAGE:TRANSCRIBE, STAGE:DIARIZE, STAGE:MERGE, VOICE:JOB_SAMPLES
 def channel_settings(config) -> dict:
     return {key: getattr(config, key, default) for key, default in CHANNEL_DEFAULTS.items()}
 
@@ -31,6 +34,15 @@ def track_settings(config) -> dict:
 def channel_tracks(config) -> dict:
     return {config.my_channel: config.my_track,
             "right" if config.my_channel == "left" else "left": config.others_track}
+
+
+def remote_label_map(diar_segments: list[dict]) -> dict[str, str]:
+    labels = {normalize_speaker_id(seg.get("speaker", "Speaker_00")) for seg in diar_segments}
+    original = {normalize_speaker_id(base.get("speaker", "Speaker_00")) for seg in diar_segments
+                if (base := seg.get("voice_base", seg)) is not None}
+    # A new target can fill a gap in raw IDs. Never renumber unrelated transcript speakers.
+    ordered = sorted(original) + sorted(labels - original)
+    return {label: f"Speaker_{index:02d}" for index, label in enumerate(ordered, 1)}
 
 
 def default_channel_speakers(channel_mode: str, one_on_one: bool) -> dict:

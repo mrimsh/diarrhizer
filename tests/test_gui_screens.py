@@ -986,6 +986,201 @@ def test_result_screen_saves_names_and_reexports(qapp, tmp_path):
     assert not screen._player_bar.isVisible()
 
 
+def test_result_enrolls_and_reviews_voice_names_before_export(qapp, tmp_path, monkeypatch):
+    import shutil
+
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QMenu
+
+    from diarrhizer.projects import ensure_scope
+    from diarrhizer.voice_profiles import read_voice_profiles
+
+    class VoiceProcess(QObject):
+        message = Signal(object)
+        exited = Signal(int)
+
+        def __init__(self, _target, args, parent):
+            super().__init__(parent)
+            self.speakers = args[1]
+            self.killed = False
+
+        def start(self):
+            pass
+
+        def kill(self):
+            self.killed = True
+
+        def finish(self, embeddings):
+            self.message.emit(("finished", embeddings))
+            self.exited.emit(0)
+
+    monkeypatch.setattr(result_screen, "ChildProcess", VoiceProcess)
+    source = _finished_job(tmp_path)
+    team = ensure_scope(tmp_path / "library", "Project", "Team")
+    enrolled, incoming = team / "enrolled", team / "incoming"
+    for job in (enrolled, incoming):
+        shutil.copytree(source, job)
+        (job / "diar").mkdir(exist_ok=True)
+        (job / "diar/diarization.json").write_text('{"segments": []}', encoding="utf-8")
+
+    screen = result_screen.ResultScreen()
+    assert screen.load(enrolled)
+    field = screen._speaker_fields["Speaker_00"]
+    field.setText("Мария")
+    menu = QMenu()
+    screen._roster_menu(menu, field)
+    action = next(item for item in menu.actions() if item.text() == "Сохранить голос в профиль")
+    assert action.isEnabled()
+    action.trigger()
+    assert screen._voice_worker.speakers == ["Speaker_00"]
+    screen._voice_worker.finish({"Speaker_00": [1.0, 0.0]})
+    assert set(read_voice_profiles(team)) == {"Мария"}
+    assert not (enrolled / "speakers.json").exists()
+    screen._save_button.click()
+
+    assert screen.load(incoming)
+    screen._voice_button.click()
+    screen._voice_worker.finish({"Speaker_01": [1.0, 0.0], "Speaker_00": [0.0, 1.0]})
+    suggested = screen._voice_match_buttons["Speaker_01"]
+    assert not suggested.isHidden()
+    assert screen._speaker_fields["Speaker_01"].text() == ""
+    suggested.click()
+    assert screen._speaker_fields["Speaker_01"].text() == "Мария"
+    assert not (incoming / "speakers.json").exists()
+    screen._speaker_fields["Speaker_01"].setText("Мария С.")
+    screen._save_button.click()
+    assert json.loads((incoming / "speakers.json").read_text(encoding="utf-8")) == {"Speaker_01": "Мария С."}
+    assert "Мария С.: Хорошо" in (incoming / "export/result.txt").read_text(encoding="utf-8")
+
+    screen._voice_button.click()
+    pending = screen._voice_worker
+    screen._voice_button.click()
+    assert pending.killed
+    pending.finish({"Speaker_00": [1.0, 0.0]})
+    assert screen._voice_match_buttons["Speaker_00"].isHidden()
+
+
+def test_result_shows_names_found_during_diarization_for_review(qapp, tmp_path):
+    from diarrhizer.pipeline.voice_refinement import job_voice_references, voice_reference_key
+    from diarrhizer.voice_profiles import save_voice_sample
+
+    job = _finished_job(tmp_path)
+    save_voice_sample(job.parent, job, "Speaker_01", "Мария", [1.0, 0.0])
+    _write(job / "diar/diarization.json", {"segments": []})
+    _write(job / "merged/segments.json", {"segments": SEGMENTS, "metadata": {"voice_suggestions": {
+        "reference_key": voice_reference_key(job_voice_references(job)),
+        "matches": {"Speaker_01": {"name": "Мария", "score": 0.9}},
+    }}})
+
+    screen = result_screen.ResultScreen()
+    assert screen.load(job)
+    assert screen._voice_worker is None
+    assert screen._voice_match_buttons["Speaker_00"].isHidden()
+    assert not screen._voice_match_buttons["Speaker_01"].isHidden()
+    assert screen._speaker_fields["Speaker_01"].text() == ""
+    screen._voice_match_buttons["Speaker_01"].click()
+    assert screen._speaker_fields["Speaker_01"].text() == "Мария"
+    assert not (job / "speakers.json").exists()
+
+
+def test_voice_review_confirms_one_reply_and_keeps_unaligned_hint_for_editor(qapp, tmp_path, monkeypatch):
+    from diarrhizer.pipeline.voice_refinement import (
+        job_voice_references,
+        voice_reference_key,
+    )
+    from diarrhizer.transcript import load_transcript
+    from diarrhizer.voice_profiles import save_voice_sample
+
+    job = _finished_job(tmp_path)
+    save_voice_sample(job.parent, job, "Speaker_01", "Мария", [1., 0.])
+    _write(job / "diar/diarization.json", {"segments": []})
+    word = {"word": "Да.", "start": .1, "end": .9, "speaker_id": "Speaker_01"}
+    first = {"start": 0, "end": 1, "speaker_id": "Speaker_01", "text": "Да.", "words": [word]}
+    second = {**SEGMENTS[2], "alignment_warning": "uncertain"}
+    unrelated = {**SEGMENTS[1], "speaker_id": "Speaker_04"}
+    hints = [{"speaker": "Speaker_01", "name": "Мария", "score": .62, "start": t, "end": t + 1.2}
+             for t in (0, 10)]
+    _write(job / "merged/segments.json", {"segments": [first, unrelated, second], "metadata": {"voice_suggestions": {
+        "reference_key": voice_reference_key(job_voice_references(job)), "review": hints,
+        "matches": {"Speaker_04": {"name": "Мария", "score": .87}},
+    }}})
+    screen = result_screen.ResultScreen()
+    assert screen.load(job)
+    assert not screen._review_button.isHidden() and len(screen._voice_reviews) == 2
+    assert screen._voice_match_buttons["Speaker_01"].isHidden()
+    play = []
+    monkeypatch.setattr(screen, "_play_from", lambda a, b: play.append((a, b)))
+    dialog = result_screen.VoiceReviewDialog
+    monkeypatch.setattr(dialog, "exec", lambda d: d.DialogCode.Rejected)
+    screen._review_button.click()
+    assert not (job / "speakers.json").exists() and load_transcript(job).manual is None
+
+    def accept(d):
+        assert d.current.text == "Да." and d.name.text() == "Мария"
+        d._play(0)
+        d.choice.setCurrentIndex(1)
+        assert not d.confirm.isEnabled()
+        d.choice.setCurrentIndex(0)
+        d.name.setText("Маша")
+        d.confirm.click()
+        return d.result()
+
+    monkeypatch.setattr(dialog, "exec", accept)
+    screen._review_button.click()
+    assert play == [(0, 1.2)]
+    transcript = load_transcript(job)
+    assert transcript.source == [first, unrelated, second]
+    assert transcript.segments[0]["speaker_id"] == transcript.segments[0]["words"][0]["speaker_id"] == "Speaker_02"
+    assert transcript.segments[1:] == [unrelated, second]
+    assert not screen._voice_match_buttons["Speaker_04"].isHidden()
+    assert json.loads((job / "speakers.json").read_text(encoding="utf-8")) == {"Speaker_02": "Маша"}
+    assert "Маша: Да." in (job / "export/result.txt").read_text(encoding="utf-8")
+    assert len(screen._voice_reviews) == 1
+
+    def edit(d):
+        assert not d.confirm.isEnabled()
+        d.edit.click()
+        return d.result()
+
+    monkeypatch.setattr(dialog, "exec", edit)
+    screen._review_button.click()
+    assert screen._editor.table.currentRow() == 2 and not screen._editor.dirty
+    assert screen._review_button.isHidden()
+
+
+def test_voice_review_rechecks_profiles_before_saving(qapp, tmp_path, monkeypatch):
+    from diarrhizer.pipeline.voice_refinement import (
+        job_voice_references,
+        voice_reference_key,
+    )
+    from diarrhizer.voice_profiles import save_voice_sample
+
+    job = _finished_job(tmp_path)
+    save_voice_sample(job.parent, job, "Speaker_03", "Борис", [1., 0.])
+    _write(job / "diar/diarization.json", {"segments": []})
+    hint = {"start": 0, "end": 1.2, "speaker": "Speaker_01", "name": "Борис", "score": .60}
+    segment = {"start": 0, "end": 1, "speaker_id": "Speaker_01", "text": "Да.",
+               "words": [{"word": "Да.", "start": 0, "end": .9, "speaker_id": "Speaker_01"}]}
+    _write(job / "merged/segments.json", {"segments": [segment], "metadata": {"voice_suggestions": {
+        "reference_key": voice_reference_key(job_voice_references(job)), "review": [hint],
+    }}})
+    screen = result_screen.ResultScreen()
+    assert screen.load(job)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, message: warnings.append(message))
+
+    def replace_before_saving(dialog):
+        save_voice_sample(job.parent, job, "Speaker_03", "Борис", [0., 1.])
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(result_screen.VoiceReviewDialog, "exec", replace_before_saving)
+    screen._review_button.click()
+    assert warnings and "изменились" in warnings[0]
+    assert not (job / "edits/transcript.json").exists()
+    assert not (job / "speakers.json").exists()
+    assert screen.load(job) and screen._review_button.isHidden()
+
+
 def test_project_job_planning_is_read_only(qapp, isolated, tmp_path):
     out = tmp_path / "new-library"
     isolated().setValue(settings_keys.OUT_DIR, str(out))

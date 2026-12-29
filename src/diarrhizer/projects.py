@@ -31,11 +31,12 @@ _RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.IGNOR
 # @description: Marker files distinguish scopes from legacy jobs. Project participants belong to its
 #   root team; named teams have independent lists. Names are single Windows-safe path components.
 #   Renames hold the shared project lock and move the scope directory, preserving historical job titles.
+#   Removing a participant also removes that participant's voice references in the same scope write.
 # @inputs: results root, project/team names, settings and explicit participant additions/removals
 # @outputs: scope paths and JSON settings; renamed directory on explicit request
 # @sideEffects: Reads/writes JSON and creates or renames directories; no external services
 # @errors: ValueError for malformed settings/unsafe names/collisions; OSError; RuntimeError if busy
-# @see: LIBRARY:JOB_IDENTITY, ARTIFACTS:WRITE_LOCK
+# @see: LIBRARY:JOB_IDENTITY, ARTIFACTS:WRITE_LOCK, VOICE:PROFILES
 def read_config(file: Path) -> dict:
     try:
         data = json.loads(Path(file).read_text(encoding="utf-8"))
@@ -139,7 +140,13 @@ def change_participant(directory: Path, name: str, *, remove: bool = False) -> N
     with job_write_lock(Path(directory)):
         people = participants(directory)
         people = [p for p in people if p != name] if remove else list(dict.fromkeys([*people, name]))
-        save_scope(directory, {"participants": people})
+        updates = {"participants": people}
+        if remove:
+            profiles = read_config(scope_file(directory)).get("voice_profiles")
+            if isinstance(profiles, dict) and name in profiles:
+                profiles.pop(name)
+                updates["voice_profiles"] = profiles
+        save_scope(directory, updates)
 
 
 def job_context(job_dir: Path) -> tuple[Path | None, Path | None]:

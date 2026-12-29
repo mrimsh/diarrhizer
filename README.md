@@ -1,4 +1,4 @@
-# Diarrhizer 2.20
+# Diarrhizer 2.21
 
 By MRIMSH
 
@@ -8,7 +8,7 @@ input audio/video file → FFmpeg → WhisperX (ASR + alignment) → speaker dia
 Two front ends share one pipeline: a desktop GUI (`python -m diarrhizer_gui.app`, see [GUI](#gui))
 and a CLI (`python -m diarrhizer run …`).
 
-**2.20** is the shared application version for the CLI, desktop GUI and Windows launcher.
+**2.21** is the shared application version for the CLI, desktop GUI and Windows launcher.
 Check it with `python -m diarrhizer --version`; the GUI shows it in the window title and sidebar.
 Click the sidebar version to browse the local release notes. The launcher checks for updates at
 startup and hourly, highlights newer versions, and can show the commit message for the version on main.
@@ -622,6 +622,48 @@ result, reloading the current result or closing the application with unsaved nam
 An empty `speakers.json` is left when recalculation starts, so an interrupted run cannot restore
 old labels from a stale export; retrying preserves the original nonempty backup. Explicit name
 overrides are saved to the job when export is reached, including an explicit empty mapping.
+
+### Voice profiles in the Result screen
+
+1. Open a finished call with diarization, listen to a speaker with **▶**, and enter their name.
+   Choose **Имена ▾ → Сохранить голос в профиль** on that speaker's row. The profile belongs to
+   the job's team or results root. Repeat from other confirmed calls to capture different microphones.
+2. In another result for that team, click **Предложить имена**. Click a suggested name to copy it
+   to the speaker's field, edit the field if needed, and click **Сохранить имена** to update the exports.
+3. Use **Имена ▾ → Удалить имя из команды** to remove a participant's profile from the team.
+
+Enrollment picks up to five continuous samples of at least three seconds. It skips detected overlaps,
+trims quiet edges and splits at pauses of 0.3 seconds or longer. Split jobs use the saved individual
+sources and the remote speaker's actual diarization intervals. If no usable sample is available,
+try another call. To refresh a profile created with earlier sampling rules, save the same speaker
+from the same call again. Existing references are never rebuilt automatically.
+
+Analysis runs locally on CPU. The first use may download the public WeSpeaker checkpoint from
+Hugging Face. Subsequent use can run from the local cache.
+
+After profiles have been saved, diarization compares short stretches of solo speech with profiles
+from the job's team. This can split one label that pyannote assigned to several voices. Diarrhizer
+first checks each label separately. It then uses clear matches across the entire call to recheck
+missed replies between 0.65 and 3 seconds. When a label has one confirmed voice and enough
+independent examples, Diarrhizer also checks longer stretches against at least three examples.
+For short replies it can listen again to the middle 80% if that leaves a full second of audio.
+For a remaining uncertain reply, Diarrhizer can test the same voice four more times, moving
+the start or end inward by 20–40 ms. A new automatic match must survive all four changes.
+When a pause lasts at least 300 ms, this check isolates the longest usable stretch of speech
+and verifies its central second. Only words in that stretch can change speaker. The recording
+and word timestamps stay intact. Recovered replies never train the profile. Unfamiliar voices
+keep ordinary `Speaker_NN` labels. If a team profile matches, its name appears as a suggestion
+on the Result screen for review.
+
+Use **Пересчитать спикеров…** on an existing result to run the new checks using its saved
+transcription. The speaker range applies to the initial pyannote pass. **Проверить реплики**
+explains each hint, including matches sensitive to small boundary changes, weaker voice
+similarities and replies between two clear matches. Neighbor hints always require manual review.
+Select a timestamp, listen to the reply alone or in context and check or edit the proposed name.
+**Подтвердить и сохранить** updates only the displayed words in the manual transcript and
+refreshes the exports. Closing the dialog leaves the suggestion pending. If the words cannot
+be isolated reliably, automatic changes and one-click confirmation are disabled for the reply.
+Use **Открыть в редакторе** to locate and split the phrase yourself.
 
 ### ASR settings and incomplete alignment
 

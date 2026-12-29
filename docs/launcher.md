@@ -1,6 +1,6 @@
 # Windows launcher
 
-Current source version: **2.20** by **MRIMSH**. The setup window and rebuilt Windows executable file/product
+Current source version: **2.21** by **MRIMSH**. The setup window and rebuilt Windows executable file/product
 properties display the shared release version; Windows company metadata names MRIMSH.
 
 `Diarrhizer.exe` is the graphical entry point for setup and everyday use on Windows 10/11 x64.
@@ -114,7 +114,9 @@ After successful setup the window offers all three actions:
 - **Запустить Diarrhizer** starts the main GUI using the created environment.
 - **Создать ярлык…** saves a Windows `.lnk`, defaulting to the actual Windows desktop directory
   (including redirected/OneDrive desktops). Its target is the environment's `pythonw.exe`, with the
-  generated `gui_entry.py` as its argument. Activation of `.venv` is unnecessary.
+  generated `gui_entry.py` as its argument. Windows Shell preserves Unicode in the shortcut
+  name and arguments across system locales. The launcher replaces an existing shortcut only
+  after saving its replacement successfully. Activation of `.venv` is unnecessary.
 - **Открыть папку запуска GUI** opens the folder containing **`Start Diarrhizer.cmd`**. This is a
   file for launching the main GUI, not an exe of the main application. It also works without activation;
   a console may briefly appear. PowerShell argument encoding preserves Unicode, spaces and `%` in paths.

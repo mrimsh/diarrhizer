@@ -1,5 +1,6 @@
 """FFmpeg adapter for audio normalization."""
 
+import math
 import os
 import re
 import shutil
@@ -117,11 +118,12 @@ def list_audio_encoders(ffmpeg_path: str) -> set[str]:
 #   decoding the recording. encode(channel=...) extracts the channel before applying profile filters.
 #   encode_tracks selects one-based audio streams explicitly; copyts/start_at_zero plus first_pts=0
 #   retains the container timeline and pads delayed streams before independent ASR or playback mixing.
-# @inputs: input_path (str or Path), output_path (str or Path), audio_profile, encoder_args, ffmpeg_path (optional override)
-# @outputs: Path to converted audio file, or [output_path, left_path, right_path] for split-stereo
+#   decode_excerpt reads a bounded part of an existing source into memory for speaker embeddings.
+# @inputs: media paths, audio profile, encoder or excerpt options, optional FFmpeg override
+# @outputs: converted paths or mono float PCM for an excerpt
 # @sideEffects: Executes FFmpeg subprocess, creates output file(s) on disk, reads DIARRHIZER_FFMPEG_PATH env var
 # @errors: RuntimeError if FFmpeg is missing or conversion fails; ValueError for unsupported channel input
-# @see: STAGE:CONVERT, CONFIG:AUDIO_FORMATS, DIAGNOSTICS:DOCTOR
+# @see: STAGE:CONVERT, CONFIG:AUDIO_FORMATS, DIAGNOSTICS:DOCTOR, ADAPTER:SPEAKER_EMBEDDING
 class FFmpegAdapter:
     """Adapter for FFmpeg audio conversion operations."""
 
@@ -164,6 +166,22 @@ class FFmpegAdapter:
     def ffmpeg_path(self) -> str:
         """Get the path to FFmpeg executable."""
         return self._ffmpeg_path or ""
+
+    def decode_excerpt(self, input_path: Path, start: float, duration: float) -> bytes:
+        """Read an excerpt as 16 kHz mono float32 little-endian PCM."""
+        if not math.isfinite(start) or not math.isfinite(duration) or start < 0 or duration <= 0:
+            raise ValueError("Invalid audio excerpt")
+        cmd = [self.ffmpeg_path, "-nostdin", "-v", "error", "-ss", f"{start:.6f}",
+               "-i", str(input_path), "-t", f"{duration:.6f}", "-vn", "-sn", "-dn",
+               "-ac", str(self.TARGET_CHANNELS), "-ar", str(self.TARGET_SAMPLE_RATE), "-f", "f32le", "pipe:1"]
+        try:
+            return subprocess.run(
+                cmd, capture_output=True, check=True, timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Не удалось извлечь фрагмент аудио: {detail}") from exc
 
     def convert_to_wav(
         self,

@@ -7,11 +7,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from diarrhizer.adapters.whisperx import WhisperXDiarizeAdapter
-from diarrhizer.audio_formats import find_job_audio
-from diarrhizer.pipeline.cache import config_mismatch, is_stale
-from diarrhizer.utils import read_json, write_json_atomic
 from diarrhizer.artifacts import SCHEMA_VERSION, provenance
-from diarrhizer.pipeline.channels import channel_audio, channel_settings, CHANNEL_DEFAULTS
+from diarrhizer.audio_formats import find_job_audio
+from diarrhizer.export.speakers import normalize_speaker_id
+from diarrhizer.pipeline.cache import config_mismatch, is_stale
+from diarrhizer.pipeline.channels import (
+    CHANNEL_DEFAULTS,
+    channel_audio,
+    channel_settings,
+)
+from diarrhizer.pipeline.voice_refinement import (
+    job_voice_references,
+    refine_diarization,
+    voice_reference_key,
+)
+from diarrhizer.utils import read_json, write_json_atomic
 
 if TYPE_CHECKING:
     from diarrhizer.pipeline.runner import JobContext
@@ -31,13 +41,17 @@ logger = logging.getLogger(__name__)
 #   One-on-one writes an explicit model-free result and never checks HF credentials or loads pyannote.
 #   Separated modes do not depend on a playback mix for cache freshness.
 #   Audio-track source choices are recorded in metadata and participate in cache validation.
+#   With compatible team profiles, a local refinement pass splits mixed labels on solo speech
+#   and separates label proposals, time-specific reviews and boundary-verified corrections.
+#   The reference set participates in cache validation. A failed refinement publishes
+#   the complete pyannote result and is retried on the next diarization run.
 # @inputs: artifacts/audio/normalized.wav (or artifacts/audio/archive.<ext>)
 # @outputs: artifacts/diar/diarization.json
 # @sideEffects: Loads pyannote model, writes diarization JSON to disk, unloads the
 #   model and clears the CUDA cache when the stage finishes,
 #   logs progress via logging (INFO, extra={"stage": "diarize"})
 # @errors: RuntimeError if HF_TOKEN missing, FileNotFoundError
-# @see: ADAPTER:WHISPERX_DIARIZE, STAGE:CONVERT, ARTIFACTS:JOB_AUDIO, PIPELINE:RUNNER
+# @see: ADAPTER:WHISPERX_DIARIZE, STAGE:CONVERT, ARTIFACTS:JOB_AUDIO, PIPELINE:RUNNER, DIARIZE:VOICE_PROFILES
 class DiarizeStage:
     """Stage for performing speaker diarization."""
 
@@ -181,6 +195,7 @@ class DiarizeStage:
                 self._diarize_adapter.unload()
                 self._diarize_adapter = None
 
+        profiles = self._refine_with_profiles(job_dir, audio_input, result) if audio_input is not None else {}
         end_time = datetime.now()
         duration = (end_time - start_time).total_seconds()
 
@@ -194,6 +209,7 @@ class DiarizeStage:
             "speakers": result.get("speakers", []),
             "metadata": {
                 **channel_settings(config),
+                **({"voice_refinement": profiles} if profiles else {}),
                 "model_free": model_free,
                 "input_audio": str(audio_input) if audio_input is not None else None,
                 "output_path": str(diar_output),
@@ -223,6 +239,28 @@ class DiarizeStage:
             "num_speakers": result.get("num_speakers", 0),
             "duration_seconds": duration,
         }
+
+    def _refine_with_profiles(self, job_dir: Path, audio: Path, result: dict) -> dict:
+        key = None
+        try:
+            references = job_voice_references(job_dir)
+            key = voice_reference_key(references)
+            if not key:
+                return {}
+            original = result.get("segments", [])
+            review = []
+            verified = []
+            segments, matches = refine_diarization(original, audio, references, review=review, verified=verified)
+            if segments is not original:
+                speakers = sorted({normalize_speaker_id(seg["speaker"]) for seg in segments})
+                result.update(segments=segments, speakers=speakers, num_speakers=len(speakers))
+            return {"reference_key": key, "status": "complete", "matches": matches,
+                    **({"verified": verified} if verified else {}),
+                    **({"review": review} if review else {})}
+        except Exception as exc:
+            logger.warning("Voice profile refinement failed. Using pyannote intervals. %s",
+                           exc, extra={"stage": self.NAME})
+            return {"reference_key": key, "status": "unavailable"}
 
     def get_artifact_paths(self, job_dir: Path) -> dict:
         """Get the expected artifact paths for this stage.
@@ -272,6 +310,18 @@ class DiarizeStage:
             other = "right" if job.config.my_channel == "left" else "left"
             source = find_job_audio(job_dir, suffix=f"_{other}")
             if source is not None and is_stale(outputs=[artifacts["diarization"]], inputs=[source]):
+                return False
+        if not (job.config.channel_mode == "me-others" and job.config.one_on_one):
+            refinement = meta.get("voice_refinement") or {}
+            if not isinstance(refinement, dict):
+                return False
+            try:
+                expected_key = voice_reference_key(job_voice_references(job_dir))
+            except (OSError, ValueError, OverflowError):
+                expected_key = None
+            if refinement.get("reference_key") != expected_key:
+                return False
+            if expected_key and refinement.get("status") != "complete":
                 return False
         stored = {
             "min_speakers": meta.get("min_speakers"),
