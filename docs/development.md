@@ -2,7 +2,7 @@
 
 ## Release version
 
-The current source version is **2.22** by **MRIMSH**. `src/diarrhizer/__init__.py` defines
+The current source version is **2.23** by **MRIMSH**. `src/diarrhizer/__init__.py` defines
 `__version__` for the CLI (`python -m diarrhizer --version`), GUI window/sidebar and Qt metadata,
 Windows launcher and provider client identity. Setuptools reads that same value when building
 package metadata; no processing libraries are imported to read the version. After changing it,
@@ -76,6 +76,10 @@ CPU-only PyTorch is valid: doctor reports it and processing must use `--device c
 Without a usable GPU, CUDA is a warning and the GUI keeps CUDA unavailable; CPU processing still works.
 Individual failed imports/DLL checks
 do not stop later diagnostics. An empty provider store fails the `summary` profile.
+
+The `dev` extra selects setuptools 80.x for its built-in `bdist_wheel` command when building
+with `--no-build-isolation`. The installed-wheel smoke checks the actual configuration directory
+even when Windows reports a short name or a redirected temporary path.
 
 The Windows workflow checks both supported Pythons, installs the CPU stack with constraints,
 runs `pip check`, tests, syntax/semantic/local-link checks and an installed-wheel CLI smoke from

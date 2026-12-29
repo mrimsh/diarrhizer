@@ -1,4 +1,4 @@
-# Diarrhizer 2.22
+# Diarrhizer 2.23
 
 By MRIMSH
 
@@ -8,7 +8,7 @@ input audio/video file → FFmpeg → WhisperX (ASR + alignment) → speaker dia
 Two front ends share one pipeline: a desktop GUI (`python -m diarrhizer_gui.app`, see [GUI](#gui))
 and a CLI (`python -m diarrhizer run …`).
 
-**2.22** is the shared application version for the CLI, desktop GUI and Windows launcher.
+**2.23** is the shared application version for the CLI, desktop GUI and Windows launcher.
 Check it with `python -m diarrhizer --version`; the GUI shows it in the window title and sidebar.
 Click the sidebar version to browse the local release notes. The launcher checks for updates at
 startup and hourly, highlights newer versions, and can show the commit message for the version on main.

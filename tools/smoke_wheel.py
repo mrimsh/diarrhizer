@@ -6,10 +6,20 @@ import tempfile
 from pathlib import Path
 
 
+# [SEMANTIC-BEGIN] PACKAGE:GUI_SMOKE
+# @purpose: Verify an installed wheel with isolated configuration and offline release history
+# @description: Compare directory identity across Windows short names and redirected temp paths.
+#   Verify the active distribution, the provider store, and the complete changelog navigation.
+# @inputs: temporary working directory and an installed GUI wheel
+# @outputs: assertion failure on a packaging or configuration mismatch
+# @sideEffects: Writes synthetic configuration and Qt settings under the temporary directory
+# @see: CONFIG:DIRECTORY, APP:CHANGELOG
 def check_gui():
-    root = Path.cwd()
+    root = Path.cwd().resolve()
+    config = root / "config"
+    config.mkdir(exist_ok=True)
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    os.environ["DIARRHIZER_CONFIG_DIR"] = str(root / "config")
+    os.environ["DIARRHIZER_CONFIG_DIR"] = str(config)
     for variable in ("DIARRHIZER_AUDIO_FORMATS_FILE", "DIARRHIZER_SUMMARY_TEMPLATES_FILE",
                      "DIARRHIZER_SUMMARY_PROVIDERS_FILE"):
         os.environ.pop(variable, None)
@@ -23,12 +33,12 @@ def check_gui():
     from diarrhizer_gui.screens.changelog_dialog import ChangelogDialog
 
     assert not env_file._SOURCE_CHECKOUT, "An editable install was imported instead of the wheel"
-    assert env_file.config_dir() == root / "config"
+    assert env_file.config_dir().samefile(config)
     env_file.write_env_file(env_file.config_dir() / ".env", {"SMOKE_VALUE": "synthetic"})
     assert env_file.read_env_file(env_file.config_dir() / ".env") == {"SMOKE_VALUE": "synthetic"}
     store = ProviderStore.load()
     store.save()
-    assert store.path.parent == root / "config"
+    assert store.path.parent.samefile(config)
     app = QApplication([])
     app.setOrganizationName("DiarrhizerWheelSmoke")
     app.setApplicationName("Smoke")
@@ -59,6 +69,7 @@ def check_gui():
         window.close()
         kill_all()
     print("Installed wheel configuration and release history navigation OK")
+# [SEMANTIC-END] PACKAGE:GUI_SMOKE
 
 
 if __name__ == "__main__":

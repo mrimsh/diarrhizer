@@ -36,6 +36,8 @@ gui = [
     "PySide6>=6.6,<6.12",
 ]
 dev = [
+    # CI builds wheels without isolation. Older Python 3.11 installs can lack bdist_wheel.
+    "setuptools>=80,<81",
     "pytest>=7.0",
     "ruff>=0.1",
 ]
