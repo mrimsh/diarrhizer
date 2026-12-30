@@ -79,6 +79,29 @@ def media_probe_command(path: Path) -> list[str]:
 # [SEMANTIC-END] ADAPTER:MEDIA_PROBE
 
 
+# [SEMANTIC-BEGIN] ADAPTER:VOICE_ENVELOPE
+# @purpose: Provide a small amplitude preview for a selected local audio stream
+# @description: Low-pass the absolute mono signal to 40 values per second before piping
+#   float32 samples. The GUI never needs the full PCM or a temporary audio file.
+# @inputs: local path and one-based stream index
+# @outputs: command arguments for an asynchronous process, or an empty list without FFmpeg
+# @see: GUI:VOICE_RECORDING, ADAPTER:FFMPEG
+ENVELOPE_RATE = 40
+
+
+def voice_envelope_command(path: Path, track: int) -> list[str]:
+    if type(track) is not int or track < 1:
+        raise ValueError("Invalid audio track")
+    executable = resolve_ffmpeg_path()
+    if not executable:
+        return []
+    return [executable, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+            "-i", str(path.absolute()), "-map", f"0:a:{track - 1}",
+            "-af", "aformat=channel_layouts=mono,aeval=abs(val(0))", "-ac", "1",
+            "-ar", str(ENVELOPE_RATE), "-f", "f32le", "pipe:1"]
+# [SEMANTIC-END] ADAPTER:VOICE_ENVELOPE
+
+
 def list_audio_encoders(ffmpeg_path: str) -> set[str]:
     """Names of the audio encoders this ffmpeg build ships (`ffmpeg -encoders`).
 
@@ -118,7 +141,7 @@ def list_audio_encoders(ffmpeg_path: str) -> set[str]:
 #   decoding the recording. encode(channel=...) extracts the channel before applying profile filters.
 #   encode_tracks selects one-based audio streams explicitly; copyts/start_at_zero plus first_pts=0
 #   retains the container timeline and pads delayed streams before independent ASR or playback mixing.
-#   decode_excerpt reads a bounded part of an existing source into memory for speaker embeddings.
+#   decode_excerpt reads a bounded part of an existing source, optionally selecting a one-based audio stream.
 # @inputs: media paths, audio profile, encoder or excerpt options, optional FFmpeg override
 # @outputs: converted paths or mono float PCM for an excerpt
 # @sideEffects: Executes FFmpeg subprocess, creates output file(s) on disk, reads DIARRHIZER_FFMPEG_PATH env var
@@ -167,12 +190,15 @@ class FFmpegAdapter:
         """Get the path to FFmpeg executable."""
         return self._ffmpeg_path or ""
 
-    def decode_excerpt(self, input_path: Path, start: float, duration: float) -> bytes:
+    def decode_excerpt(self, input_path: Path, start: float, duration: float, track: int | None = None) -> bytes:
         """Read an excerpt as 16 kHz mono float32 little-endian PCM."""
         if not math.isfinite(start) or not math.isfinite(duration) or start < 0 or duration <= 0:
             raise ValueError("Invalid audio excerpt")
+        if track is not None and (type(track) is not int or track < 1):
+            raise ValueError("Invalid audio track")
+        mapping = ["-map", f"0:a:{track - 1}"] if track is not None else []
         cmd = [self.ffmpeg_path, "-nostdin", "-v", "error", "-ss", f"{start:.6f}",
-               "-i", str(input_path), "-t", f"{duration:.6f}", "-vn", "-sn", "-dn",
+               "-protocol_whitelist", "file", "-i", str(input_path), *mapping, "-t", f"{duration:.6f}", "-vn", "-sn", "-dn",
                "-ac", str(self.TARGET_CHANNELS), "-ar", str(self.TARGET_SAMPLE_RATE), "-f", "f32le", "pipe:1"]
         try:
             return subprocess.run(
@@ -257,7 +283,7 @@ class FFmpegAdapter:
         cmd.append(str(output_path))
 
         try:
-            result = subprocess.run(
+            subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,

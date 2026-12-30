@@ -100,16 +100,19 @@ class VoiceExcerpt:
 # @purpose: Encode a single-speaker excerpt locally with a fixed WeSpeaker checkpoint
 # @description: Decode only the requested excerpt. Load WeSpeaker on CPU on the first usable
 #   input. Reuse an existing model cache offline and request only the pinned public weights on a cache miss.
-#   Filter pauses for enrollment. Reuse decoded samples for boundary and pause verification.
+#   Filter pauses for enrollment and expose the exact retained speech time for sample playback.
+#   Reuse decoded samples for boundary and pause verification. Support an explicit audio stream.
 # @inputs: local audio path, start, duration, optional minimum clean length and center crop flag
 # @outputs: timed excerpt or embedding as floats, None for unusable input
 # @sideEffects: Calls FFmpeg and may populate the Hugging Face model cache; audio stays local
 # @errors: RuntimeError for model loading or decoding failures
 # @see: ADAPTER:FFMPEG, VOICE:JOB_SAMPLES, VOICE:CLEAN_SAMPLE
 class SpeakerEmbedding:
-    def __init__(self) -> None:
+    def __init__(self, track: int | None = None) -> None:
         self._ffmpeg = FFmpegAdapter()
         self._inference = None
+        self.track = track
+        self.last_speech = None
 
     def _load_model(self):
         from huggingface_hub import hf_hub_download, try_to_load_from_cache
@@ -131,7 +134,7 @@ class SpeakerEmbedding:
     def excerpt(self, path: Path, start: float, duration: float) -> VoiceExcerpt | None:
         import numpy as np
 
-        pcm = self._ffmpeg.decode_excerpt(path, start, duration)
+        pcm = self._ffmpeg.decode_excerpt(path, start, duration, self.track)
         samples = np.frombuffer(pcm, dtype="<f4")
         rate = self._ffmpeg.TARGET_SAMPLE_RATE
         if samples.size < rate * duration * 0.9:
@@ -140,6 +143,7 @@ class SpeakerEmbedding:
 
     def encode(self, path: Path, start: float, duration: float, *,
                min_speech: float = 0, center: bool = False) -> list[float] | None:
+        self.last_speech = None
         clip = self.excerpt(path, start, duration)
         if clip is None:
             return None
@@ -147,7 +151,10 @@ class SpeakerEmbedding:
             return clip.encode(80)
         samples = clip.samples
         if min_speech:
-            samples = _clean_sample(samples, clip.rate, min_speech)
+            left, right, _ = _speech_bounds(samples, clip.rate, min_speech)
+            samples = samples[left:right]
+            if right > left:
+                self.last_speech = (start + left / clip.rate, start + right / clip.rate)
         return self._encode_samples(samples)
 
     def _encode_samples(self, samples) -> list[float] | None:

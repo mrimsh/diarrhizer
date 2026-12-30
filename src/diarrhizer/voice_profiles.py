@@ -2,6 +2,7 @@
 
 import math
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 
 from diarrhizer.adapters.speaker_embedding import EMBEDDING_MODEL, SpeakerEmbedding
@@ -43,6 +44,8 @@ def _unit(vector: list[float]) -> list[float]:
 # @description: Update the roster and its bounded references in one atomic scope write under the
 #   existing scope lock. Saving the same recording and label again replaces that reference. The
 #   result screen and diarization use the same team, project or results-root scope for each job.
+#   Keep optional recording identifiers and retained ranges alongside existing numeric samples.
+#   Explicit time selections use separate keys. Never store a path or raw audio in the details.
 # @inputs: scope, job, confirmed participant name and one embedding
 # @outputs: named references tied to the exact embedding checkpoint
 # @sideEffects: Reads job/scope metadata, writes scope settings on explicit enrollment
@@ -60,18 +63,27 @@ def read_voice_profiles(directory: Path) -> dict:
     return profiles
 
 
-def save_voice_sample(directory: Path, job: Path, speaker: str, name: str, embedding: list[float]) -> None:
-    name = name.strip()
-    vector = _unit(embedding)
-    if not name or not vector:
-        raise ValueError("Для голосового профиля нужны имя и разборчивый образец речи.")
+def recording_identity(job: Path) -> str:
     run = read_object(job / RUN_METADATA)
     source = run.get("source_fingerprint")
     identity = read_config(job / JOB_FILE)
     recording = source.get("sha256") if isinstance(source, dict) else None
     recording = recording or identity.get("created_at") or str(job.resolve())
-    key = digest(f"{recording}\n{speaker}")
+    return str(recording)
 
+
+def save_voice_sample(directory: Path, job: Path, speaker: str, name: str, embedding: list[float],
+                      *, details: dict | None = None) -> None:
+    recording = recording_identity(job)
+    info = {**(details or {}), "title": job.name, "speaker": speaker, "recording": digest(recording)}
+    store_reference(directory, name, digest(f"{recording}\n{speaker}"), embedding, info)
+
+
+def store_reference(directory: Path, name: str, key: str, embedding: list[float], info: dict) -> None:
+    name = name.strip()
+    vector = _unit(embedding)
+    if not name or not vector:
+        raise ValueError("Для голосового профиля нужны имя и разборчивый образец речи.")
     with job_write_lock(directory):
         if not directory.is_dir():
             raise FileNotFoundError("Папка команды больше недоступна.")
@@ -84,7 +96,11 @@ def save_voice_sample(directory: Path, job: Path, speaker: str, name: str, embed
             raise ValueError(f"Некорректные образцы голосового профиля: {name}")  # noqa: TRY004 - invalid JSON value
         samples.pop(key, None)
         samples[key] = vector
-        profiles[name] = {"model": EMBEDDING_MODEL, "samples": dict(list(samples.items())[-MAX_REFERENCES:])}
+        samples = dict(list(samples.items())[-MAX_REFERENCES:])
+        details = profile.get("details", {})
+        details = {k: v for k, v in details.items() if k in samples} if isinstance(details, dict) else {}
+        details[key] = {**info, "saved": datetime.now().isoformat(timespec="seconds")}
+        profiles[name] = {"model": EMBEDDING_MODEL, "samples": samples, "details": details}
         save_scope(directory, {"participants": [*participants(directory), name], "voice_profiles": profiles})
 # [SEMANTIC-END] VOICE:PROFILES
 
@@ -160,7 +176,7 @@ def _manual_solo_spans(turns: dict, diarized: dict) -> dict:
 def _clips(spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
     clips = []
     for start, end in sorted(spans, key=lambda span: span[0] - span[1]):
-        while end - start >= MIN_CLIP_SECONDS:
+        while end - start >= MIN_CLIP_SECONDS - 1e-9:
             duration = min(end - start, MAX_CLIP_SECONDS)
             clips.append((start, duration))
             if len(clips) == MAX_CLIP_ATTEMPTS:
@@ -187,7 +203,7 @@ def _audio_for_channel(job: Path, channel: str, meta: dict) -> Path | None:
 #   with merge. Intersect manual changes with solo speech. Only isolated, undiarized channels
 #   use transcript intervals alone. Filter pauses on every source and retry rejected candidates.
 # @inputs: job path and requested speaker IDs
-# @outputs: one normalized embedding per speaker with usable solo audio, plus a read-only revision check
+# @outputs: one normalized embedding per speaker, optional source ranges and a read-only revision check
 # @sideEffects: Reads artifacts and decodes bounded excerpts; WeSpeaker can populate the model cache
 # @errors: OSError, ValueError for unusable artifacts, RuntimeError for inference failures
 # @see: READ:CURRENT_TRANSCRIPT, VOICE:SOLO_SPANS, AUDIO:CHANNEL_MODE, ADAPTER:SPEAKER_EMBEDDING
@@ -203,7 +219,7 @@ def voice_job_revision(job: Path) -> tuple:
     return tuple(revision)
 
 
-def collect_voice_embeddings(job: Path, speakers: list[str]) -> dict[str, list[float]]:
+def collect_voice_embeddings(job: Path, speakers: list[str], *, details: dict | None = None) -> dict[str, list[float]]:
     diar_path = job / DIARIZATION
     if not diar_path.is_file():
         raise FileNotFoundError("Сначала выполните диаризацию этого звонка.")
@@ -246,22 +262,27 @@ def collect_voice_embeddings(job: Path, speakers: list[str]) -> dict[str, list[f
     encoder = None
     embeddings = {}
     for speaker in speakers:
-        options = [(path, _clips(per_channel[channel].get(speaker, [])))
+        options = [(path, _clips(per_channel[channel].get(speaker, [])), channel)
                    for channel, path in audio.items() if path is not None]
         if not options:
             continue
-        path, clips = max(options, key=lambda option: sum(d for _, d in option[1][:MAX_CLIPS_PER_SPEAKER]))
+        path, clips, channel = max(options, key=lambda option: sum(d for _, d in option[1][:MAX_CLIPS_PER_SPEAKER]))
         vectors = []
+        ranges = []
         for start, duration in clips:
             if encoder is None:
                 encoder = SpeakerEmbedding()
             vector = encoder.encode(path, start, duration, min_speech=MIN_CLIP_SECONDS)
             if vector:
                 vectors.append(vector)
+                if details is not None and encoder.last_speech:
+                    ranges.append(encoder.last_speech)
                 if len(vectors) == MAX_CLIPS_PER_SPEAKER:
                     break
         if average := mean_voice(vectors):
             embeddings[speaker] = average
+            if details is not None:
+                details[speaker] = {"channel": channel, "ranges": ranges}
     return embeddings
 # [SEMANTIC-END] VOICE:JOB_SAMPLES
 

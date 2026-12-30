@@ -85,6 +85,7 @@ class _QueueLogHandler(logging.Handler):
 #   run_account_task() runs one account action of a subscription provider (status, sign in, sign out, model
 #   list, limits - ADAPTER:LLM_ACCOUNTS); a sign-in reports the address to open as an ("event", ...) message.
 #   run_voice_task() computes embeddings from saved job audio. Profile and name writes stay in the GUI.
+#   run_recording_task() analyzes an explicit selection or scores several voices on one timeline.
 # @inputs: queue, mode + run_pipeline() kwargs (picklable) | queue | job_dir + template/provider dicts + note | provider dict + env
 # @outputs: tuples on the queue (see module docstring)
 # @sideEffects: Everything run_pipeline does (files, GPU, model downloads); doctor's imports and probes;
@@ -117,6 +118,22 @@ def run_doctor_task(queue) -> None:
     queue.put(("checks", doctor.run_all_checks()))
 
 
+def run_recording_task(queue, recording, bounds, references) -> None:
+    _ensure_std_streams()
+    from diarrhizer.voice_recording import analyze_interval, compare_recording
+
+    try:
+        if references is None:
+            result = analyze_interval(recording, *bounds)
+        else:
+            result = compare_recording(recording, bounds[1], references,
+                                       lambda done, total: queue.put(("progress", done, total)))
+    except Exception as exc:
+        queue.put(("failed", type(exc).__name__, str(exc)))
+    else:
+        queue.put(("finished", result))
+
+
 def run_voice_task(queue, job_dir: str, speakers: list[str]) -> None:
     _ensure_std_streams()
     from pathlib import Path
@@ -124,11 +141,12 @@ def run_voice_task(queue, job_dir: str, speakers: list[str]) -> None:
     from diarrhizer.voice_profiles import collect_voice_embeddings
 
     try:
-        embeddings = collect_voice_embeddings(Path(job_dir), speakers)
+        details = {}
+        embeddings = collect_voice_embeddings(Path(job_dir), speakers, details=details)
     except Exception as exc:
         queue.put(("failed", type(exc).__name__, str(exc)))
     else:
-        queue.put(("finished", embeddings))
+        queue.put(("finished", embeddings, details))
 
 
 # run_summary_task / run_provider_check_task: a model call can take minutes, and a subscription CLI starts

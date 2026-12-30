@@ -1,6 +1,6 @@
 # Architecture
 
-Current source version: **2.23**, shared by the CLI, desktop GUI and Windows launcher.
+Current source version: **2.24**, shared by the CLI, desktop GUI and Windows launcher.
 The [2.x roadmap](roadmap.md) describes the direction toward autonomous call logging, a separate
 call agent and optional integration skills; those capabilities remain planned.
 
@@ -167,13 +167,30 @@ opens the same read-only preview/confirmation dialog after the native drop handl
 groups are discovered from markers and remain available as targets. Dropping onto jobs or dragging external
 files into this tree is rejected. MainWindow's existing file-import drop remains available outside history.
 
-Speaker assignments (`speakers.json`) remain per-job. Explicit Add/Remove actions edit only the current
-team/root roster. Typing a new speaker name and exporting it never implicitly changes that roster.
+Speaker assignments (`speakers.json`) remain per-job. The library root, a project and each of its
+teams have independent rosters. Typing and exporting a speaker name never implicitly edits a roster.
+`members.py` (`LIBRARY:MEMBERS`) checks the displayed roster under the scope lock. Copy and move
+validate all selected names against the destination in the same library before writing. A move
+writes the destination first and restores it if the source write fails. Each marker write is atomic.
+An interruption between writes can leave a copy in both places. The manager never moves audio.
 
 Explicit voice enrollment adds the participant and their WeSpeaker reference to the same scope marker
 under `voice_profiles`. Each name retains up to eight references tied to the checkpoint revision.
 Saving the same source recording and speaker label again replaces its reference. Removing the participant
-also removes their voice references in the same scope write.
+also removes their voice references in the same scope write. Optional `details` are indexed by
+the same reference keys as `samples` and pruned together. They store a source identifier, display
+title, acquisition time, retained intervals and channel or stream for playback. Legacy vectors
+without these details still participate in comparisons. Audio stays at its original location.
+
+`voice_recording.py` (`VOICE:RECORDING`, `VOICE:INTERVAL`, `VOICE:TIMELINE`) accepts saved job
+audio or an explicitly opened local file. A manual reference key includes the source, channel,
+track and selected bounds. Enrollment clips the selection to solo speech where diarization exists
+and rejects multiple speaker labels. Direct file selection relies on the user to choose a solo
+voice. The manager uses a separate player and a temporary amplitude envelope for the chosen stream.
+Its child process encodes each usable window once for all participants. A preview uses direct
+profile scores without the call-wide recovery steps. Filtering visible rows preserves competitors.
+Project profiles can be included in a team preview explicitly. This leaves the roster used for
+diarization unchanged.
 
 ### Job
 

@@ -293,7 +293,8 @@ class RediarizeDialog(QDialog):
 #   Diarization requests only enqueue work; the runner backs up names when the stage actually starts.
 # @inputs: job artifacts and user edits
 # @outputs: rendered transcript, saved mapping and exports, queued run requests
-# @sideEffects: Reads job files; explicit actions save names, a manual revision or team voice profiles
+# @sideEffects: Reads job files; explicit actions save names, a manual revision or team voice profiles.
+#   Opens the shared participant manager at the current playhead or a named profile, preserving drafts.
 # @errors: Disk/schema failures are reported in the screen or a dialog
 # @see: CONFIG:RESUME, GUI:REEXPORT, GUI:JOB_PLANS, VOICE:PROFILES, DIARIZE:VOICE_SUGGESTIONS, GUI:VOICE_REVIEW
 class ResultScreen(QWidget):
@@ -367,6 +368,9 @@ class ResultScreen(QWidget):
 
         # --- speakers ---
         speakers_title = QLabel("Спикеры")
+        self._members_button = QPushButton("Участники и голоса…")
+        self._members_button.setToolTip("Образцы голосов, сравнение на шкале времени и перенос участников")
+        self._members_button.clicked.connect(lambda: self._manage_members())
         speakers_title.setStyleSheet("font-weight: 600; padding-top: 6px;")
         self._speakers_grid = QGridLayout()
         self._speakers_grid.setHorizontalSpacing(8)
@@ -466,7 +470,7 @@ class ResultScreen(QWidget):
         self._editor.cancel_requested.connect(self._cancel_edits)
         self._editor.play_requested.connect(self._play_from)
         self._editor.hide()
-        self._view_controls = (speakers_title, self._speakers_scroll, self._speakers_hint,
+        self._view_controls = (speakers_title, self._members_button, self._speakers_scroll, self._speakers_hint,
                                self._save_button, self._rediarize_button, self._voice_button, self._edit_button,
                                self._search_bar, self._transcript)
 
@@ -497,7 +501,10 @@ class ResultScreen(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.addLayout(header)
-        layout.addWidget(speakers_title)
+        speakers_header = QHBoxLayout()
+        speakers_header.addWidget(speakers_title, 1)
+        speakers_header.addWidget(self._members_button)
+        layout.addLayout(speakers_header)
         layout.addWidget(self._speakers_scroll)
         layout.addWidget(self._speakers_hint)
         layout.addLayout(actions_row)
@@ -714,6 +721,10 @@ class ResultScreen(QWidget):
                 lambda checked=False: self._start_voice_work((speaker, field.text().strip())),
             )
             enroll.setEnabled(bool(field.text().strip()) and self._voice_worker is None)
+        name = field.text().strip()
+        if name in known:
+            inspect = menu.addAction("Открыть профиль участника…", lambda checked=False, n=name: self._manage_members(n))
+            inspect.setEnabled(self._voice_worker is None)
         remove = menu.addMenu("Удалить имя из команды")
         for name in known:
             remove.addAction(name, lambda checked=False, n=name: self._change_roster(n, remove=True))
@@ -819,8 +830,21 @@ class ResultScreen(QWidget):
         self._load_job(job)
         self._set_status("Реплика подтверждена. Ручная версия и экспорты обновлены.", "#2f7d52")
 
+    def _manage_members(self, member=None):
+        from diarrhizer_gui.screens.member_dialog import open_members
+
+        if not self._job_dir:
+            return
+        position = 0.
+        if self._player and not self._player_bar.isHidden():
+            self._player.pause()
+            position = self._player.position() / 1000
+        if open_members(self, self._roster_dir, self._job_dir, position, member=member):
+            self.refresh_team()
+
     def _update_voice_controls(self) -> None:
         running = self._voice_worker is not None
+        self._members_button.setEnabled(not running)
         self._review_button.setEnabled(not running)
         self._voice_button.setText("Отменить анализ голосов" if running else "Предложить имена")
         self._voice_button.setEnabled(self._has_diarization and bool(self._speaker_fields))
@@ -910,7 +934,8 @@ class ResultScreen(QWidget):
                 with job_write_lock(job):
                     if revision != voice_job_revision(job):
                         raise ValueError("Задание изменилось. Откройте результат заново и повторите анализ.")
-                    save_voice_sample(scope, job, speaker, name, embeddings[speaker])
+                    details = replies[-1][2] if len(replies[-1]) > 2 else {}
+                    save_voice_sample(scope, job, speaker, name, embeddings[speaker], details=details.get(speaker))
                 self.refresh_team()
                 self._set_status(f"Голосовой профиль «{name}» сохранён.", "#2f7d52")
             else:

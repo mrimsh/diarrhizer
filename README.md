@@ -1,4 +1,4 @@
-# Diarrhizer 2.23
+# Diarrhizer 2.24
 
 By MRIMSH
 
@@ -8,7 +8,7 @@ input audio/video file → FFmpeg → WhisperX (ASR + alignment) → speaker dia
 Two front ends share one pipeline: a desktop GUI (`python -m diarrhizer_gui.app`, see [GUI](#gui))
 and a CLI (`python -m diarrhizer run …`).
 
-**2.23** is the shared application version for the CLI, desktop GUI and Windows launcher.
+**2.24** is the shared application version for the CLI, desktop GUI and Windows launcher.
 Check it with `python -m diarrhizer --version`; the GUI shows it in the window title and sidebar.
 Click the sidebar version to browse the local release notes. The launcher checks for updates at
 startup and hourly, highlights newer versions, and can show the commit message for the version on main.
@@ -623,11 +623,38 @@ An empty `speakers.json` is left when recalculation starts, so an interrupted ru
 old labels from a stale export; retrying preserves the original nonempty backup. Explicit name
 overrides are saved to the job when export is reached, including an explicit empty mapping.
 
+### Participants and voice profiles
+
+Open **Участники и голоса…** in History or in a call's Result screen. To jump to a saved
+participant from their speaker row, use **Имена ▾ → Открыть профиль участника…**. The manager
+is also available in project and team settings. Choose the project, team or **Без проекта** on the left.
+
+- **Профиль** lists a participant's saved samples. Rename the participant, listen to a sample,
+  remove individual samples or clear the voice while keeping the name. Playback needs the
+  original audio. Older profiles without timestamps still work for matching. Save a fresh
+  sample to enable playback.
+- **Запись и совпадения** opens at the current playhead from Result. Alternatively, use
+  **Звонок…** or **Файл…** and select the audio track. Drag across the waveform or enter
+  exact times, listen to the selection, choose or type a name and click **Сохранить образец**.
+  Include at least three continuous seconds of one voice. When opening a file directly, check
+  for other voices by ear because there is no diarization to exclude overlaps. Each profile
+  holds up to eight samples. The manager stores voice vectors and source details. It asks you
+  to reopen external files for playback if needed.
+- **Сравнить голоса** draws one row per voice. Hover for similarity scores and double-click
+  to listen. Strong color marks a best score of at least 0.65 with a lead of at least 0.08.
+  A score measures similarity. This preview leaves speakers and exports
+  unchanged. **Только выбранные** hides other rows while keeping their scores in the comparison.
+  In a team, **Голоса проекта** also compares project profiles for this preview.
+- Use **Ctrl** or **Shift** to select several people. **Копировать…** and **Переместить…**
+  transfer names with all their samples to an existing project or team in this library.
+  Copies are independent. A conflicting profile blocks the whole selection. Moving a person
+  removes them from the source roster. Existing transcripts keep their speaker names.
+
 ### Voice profiles in the Result screen
 
 1. Open a finished call with diarization, listen to a speaker with **▶**, and enter their name.
    Choose **Имена ▾ → Сохранить голос в профиль** on that speaker's row. The profile belongs to
-   the job's team or results root. Repeat from other confirmed calls to capture different microphones.
+   the job's team, project or results root. Repeat from other confirmed calls to capture different microphones.
 2. In another result for that team, click **Предложить имена**. Click a suggested name to copy it
    to the speaker's field, edit the field if needed, and click **Сохранить имена** to update the exports.
 3. Use **Имена ▾ → Удалить имя из команды** to remove a participant's profile from the team.

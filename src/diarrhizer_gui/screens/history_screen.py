@@ -278,6 +278,7 @@ class JobTree(QTreeWidget):
 #   with the rows; a click on a sortable header (all but "Действия") re-sorts self._jobs in Python and
 #   rebuilds the table. Default order: date, newest first. Empty values go last in both directions.
 #   The sort column/direction and the widths the user dragged are kept in QSettings
+#   Open the participant manager for the selected job, scope or current library root.
 #   Default view is a project/team tree; independent toggles hide either grouping or show the flat table.
 #   Group settings edit the on-disk scope, including directory renames guarded against queued writers.
 #   (settings_keys.HISTORY_*); values that do not fit the table are ignored. "Файл" fills the free width
@@ -332,6 +333,9 @@ class HistoryScreen(QWidget):
         path_row.addWidget(self._path_field, stretch=1)
         path_row.addWidget(browse_button)
         path_row.addWidget(refresh_button)
+        self._members = QPushButton("Участники и голоса…")
+        self._members.clicked.connect(self._manage_members)
+        path_row.addWidget(self._members)
 
         self._filter_field = QLineEdit()
         self._filter_field.setPlaceholderText("Поиск по заданию, файлу, проекту или команде…")
@@ -795,6 +799,21 @@ class HistoryScreen(QWidget):
             directory = Path(item.data(0, Qt.ItemDataRole.UserRole))
             if any(j.job_dir == directory and j.can_view_result for j in self._jobs):
                 self.view_result_requested.emit(directory)
+
+    def _manage_members(self):
+        from diarrhizer_gui.screens.member_dialog import open_members
+
+        root = Path(self._path_field.text())
+        if not self._path_field.text().strip() or not root.is_dir():
+            QMessageBox.information(self, "Участники", "Выберите существующую папку результатов.")
+            return
+        item = self._tree.currentItem() if self._display_grouped else None
+        if item and item.isSelected() and item.data(0, Qt.ItemDataRole.UserRole + 1) == "scope":
+            open_members(self, Path(item.data(0, Qt.ItemDataRole.UserRole)))
+            return
+        jobs = self._selected_job_paths()
+        job = next(iter(jobs)) if len(jobs) == 1 else None
+        open_members(self, job.parent if job else root, job)
 
     def _edit_group(self):
         item = self._tree.currentItem()

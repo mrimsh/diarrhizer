@@ -24,7 +24,6 @@ from diarrhizer.projects import (
     DEFAULT_TEMPLATE,
     PROJECT_FILE,
     TEAM_FILE,
-    change_participant,
     ensure_scope,
     inherited_settings,
     list_scopes,
@@ -64,7 +63,7 @@ def set_storage(fields, values):
 #   active/queued descendants block edits that move it. Merely opening/cancelling an existing scope is read-only.
 # @inputs: scope directory, busy predicate
 # @outputs: saved defaults, renamed directory, explicit roster changes
-# @sideEffects: Writes scope JSON, renames scope on Save, edits roster only on Add/Remove
+# @sideEffects: Writes scope JSON, renames scope on Save, explicit edits in the participant manager
 # @errors: File/config errors displayed in the dialog
 # @see: LIBRARY:SCOPES, GUI:PROJECT_SELECTION
 class ScopeDialog(QDialog):
@@ -108,15 +107,9 @@ class ScopeDialog(QDialog):
         set_storage(self._storage, defaults["storage"])
         self._people = QListWidget()
         self._people.addItems(participants(self.directory))
-        self._person = QLineEdit()
-        self._person.setPlaceholderText("Новое имя участника")
-        add = QPushButton("Добавить")
-        add.clicked.connect(lambda: self._change_person(False))
-        remove = QPushButton("Удалить выбранное имя")
-        remove.clicked.connect(lambda: self._change_person(True))
-        row = QHBoxLayout()
-        row.addWidget(self._person, 1)
-        row.addWidget(add)
+        manage = QPushButton("Участники и голосовые профили…")
+        manage.clicked.connect(self._manage)
+        self._people.itemDoubleClicked.connect(self._manage)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
@@ -124,23 +117,17 @@ class ScopeDialog(QDialog):
         layout.addLayout(form)
         layout.addWidget(QLabel("Известные участники этой команды / корня:"))
         layout.addWidget(self._people, 1)
-        layout.addLayout(row)
-        layout.addWidget(remove)
-        layout.addWidget(QLabel("Добавление и удаление имён сохраняется сразу; имена в заданиях сохраняются отдельно."))
+        layout.addWidget(manage)
+        layout.addWidget(QLabel("Изменения участников сохраняются сразу. Имена в заданиях хранятся отдельно."))
         layout.addWidget(buttons)
 
-    def _change_person(self, remove):
-        current = self._people.currentItem()
-        name = current.text() if remove and current else self._person.text().strip() if not remove else ""
-        if not name:
-            return
-        try:
-            change_participant(self.directory, name, remove=remove)
+    def _manage(self):
+        from diarrhizer_gui.screens.member_dialog import open_members
+
+        item = self._people.currentItem()
+        if open_members(self, self.directory, member=item.text() if item else None):
             self._people.clear()
             self._people.addItems(participants(self.directory))
-            self._person.clear()
-        except (OSError, ValueError, RuntimeError) as exc:
-            QMessageBox.warning(self, "Участники", str(exc))
 
     def _save(self):
         try:
