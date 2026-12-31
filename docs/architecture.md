@@ -1,6 +1,6 @@
 # Architecture
 
-Current source version: **2.24**, shared by the CLI, desktop GUI and Windows launcher.
+Current source version: **2.25**, shared by the CLI, desktop GUI and Windows launcher.
 The [2.x roadmap](roadmap.md) describes the direction toward autonomous call logging, a separate
 call agent and optional integration skills; those capabilities remain planned.
 
@@ -191,6 +191,17 @@ Its child process encodes each usable window once for all participants. A previe
 profile scores without the call-wide recovery steps. Filtering visible rows preserves competitors.
 Project profiles can be included in a team preview explicitly. This leaves the roster used for
 diarization unchanged.
+
+`VOICE:REGROUP` offers an optional correction pass on the Result screen. The comparison
+worker scores solo speech on the diarized track with the job's current references. It cuts
+at transcript starts when both sides retain a second and limits windows to three seconds. A name
+requires at least three seconds of strict matches across the call. `VOICE:WINDOW_REVIEW`
+limits candidates to aligned words from unchanged rows. Approved ranges are applied to
+each row from right to left. Each profile shares one target per channel and source track,
+preferring an already named label. An unnamed label can be reused if every word under it
+was approved for the same voice. Before saving a manual revision and refreshing exports,
+the GUI rechecks the original transcript, audio, profiles and saved names under locks.
+The raw diarization and baseline merge stay available.
 
 ### Job
 

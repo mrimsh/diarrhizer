@@ -295,6 +295,8 @@ class RediarizeDialog(QDialog):
 # @outputs: rendered transcript, saved mapping and exports, queued run requests
 # @sideEffects: Reads job files; explicit actions save names, a manual revision or team voice profiles.
 #   Opens the shared participant manager at the current playhead or a named profile, preserving drafts.
+#   Optional call-wide regrouping previews aligned word changes and checks job and profile
+#   snapshots again under lock before writing a manual revision and refreshed exports.
 # @errors: Disk/schema failures are reported in the screen or a dialog
 # @see: CONFIG:RESUME, GUI:REEXPORT, GUI:JOB_PLANS, VOICE:PROFILES, DIARIZE:VOICE_SUGGESTIONS, GUI:VOICE_REVIEW
 class ResultScreen(QWidget):
@@ -371,6 +373,9 @@ class ResultScreen(QWidget):
         self._members_button = QPushButton("Участники и голоса…")
         self._members_button.setToolTip("Образцы голосов, сравнение на шкале времени и перенос участников")
         self._members_button.clicked.connect(lambda: self._manage_members())
+        self._recheck_button = QPushButton("Перепроверить спикеров…")
+        self._recheck_button.setToolTip("Разделить смешанные реплики и объединить дубли по голосовым профилям")
+        self._recheck_button.clicked.connect(self._recheck_speakers)
         speakers_title.setStyleSheet("font-weight: 600; padding-top: 6px;")
         self._speakers_grid = QGridLayout()
         self._speakers_grid.setHorizontalSpacing(8)
@@ -470,7 +475,8 @@ class ResultScreen(QWidget):
         self._editor.cancel_requested.connect(self._cancel_edits)
         self._editor.play_requested.connect(self._play_from)
         self._editor.hide()
-        self._view_controls = (speakers_title, self._members_button, self._speakers_scroll, self._speakers_hint,
+        self._view_controls = (speakers_title, self._members_button, self._recheck_button,
+                               self._speakers_scroll, self._speakers_hint,
                                self._save_button, self._rediarize_button, self._voice_button, self._edit_button,
                                self._search_bar, self._transcript)
 
@@ -503,6 +509,7 @@ class ResultScreen(QWidget):
         layout.addLayout(header)
         speakers_header = QHBoxLayout()
         speakers_header.addWidget(speakers_title, 1)
+        speakers_header.addWidget(self._recheck_button)
         speakers_header.addWidget(self._members_button)
         layout.addLayout(speakers_header)
         layout.addWidget(self._speakers_scroll)
@@ -830,6 +837,55 @@ class ResultScreen(QWidget):
         self._load_job(job)
         self._set_status("Реплика подтверждена. Ручная версия и экспорты обновлены.", "#2f7d52")
 
+    def _recheck_speakers(self):
+        from diarrhizer.pipeline.voice_recheck import apply_regrouping
+        from diarrhizer.pipeline.voice_refinement import job_voice_references
+        from diarrhizer.voice_recording import job_recordings
+        from diarrhizer_gui.screens.voice_recheck_dialog import VoiceRecheckDialog
+
+        if not self._names_settled("перепроверка спикеров"):
+            return
+        job, version = self._job_dir, self._version
+        names = dict(self._job_names)
+        saved = False
+        try:
+            references = job_voice_references(job)
+            if not references:
+                raise ValueError("Сначала добавьте голосовые профили в список участников этого звонка.")
+            source = next((s for s in job_recordings(job) if s.diarized), None)
+            if not source or not source.spans():
+                raise ValueError("Нужны исходная дорожка и разметка диаризации. Режим один на один не поддерживается.")
+            if not any((s.get("channel") or "") == source.channel for s in version.segments):
+                raise ValueError("Канал диаризации не совпадает с разметкой реплик. Проверьте настройки дорожек.")
+            revision = source.revision()
+            dialog = VoiceRecheckDialog(self, version, names, source, references, not self._player_bar.isHidden())
+            dialog.play_requested.connect(self._play_from)
+            try:
+                dialog.worker.start()
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    return
+                changes = dialog.approved()
+            finally:
+                if self._player:
+                    self._player.pause()
+                dialog.deleteLater()
+            with job_write_lock(job), job_write_lock(self._roster_dir):
+                if (job != self._job_dir or load_transcript(job) != version or source.revision() != revision
+                        or read_job_settings(job)["speakers"] != names or references != job_voice_references(job)):
+                    raise ValueError("Запись, имена или профили изменились. Откройте результат заново.")
+                segments, updated = apply_regrouping(version, names, changes)
+                save_revision(job, version, segments)
+                saved = True
+                reexport(job, updated)
+        except (OSError, ValueError, RuntimeError) as exc:
+            if saved:
+                self._load_job(job)
+            prefix = "Ручная версия сохранена. Проверьте имена и повторите экспорт. " if saved else ""
+            QMessageBox.warning(self, "Перепроверка спикеров", prefix + str(exc))
+            return
+        self._load_job(job)
+        self._set_status(f"Исправлено фрагментов — {len(changes)}. Экспорты обновлены.", "#2f7d52")
+
     def _manage_members(self, member=None):
         from diarrhizer_gui.screens.member_dialog import open_members
 
@@ -845,6 +901,8 @@ class ResultScreen(QWidget):
     def _update_voice_controls(self) -> None:
         running = self._voice_worker is not None
         self._members_button.setEnabled(not running)
+        self._recheck_button.setEnabled(bool(not running and self._has_diarization and self._version
+                                             and not self._version.conflict and self._segments))
         self._review_button.setEnabled(not running)
         self._voice_button.setText("Отменить анализ голосов" if running else "Предложить имена")
         self._voice_button.setEnabled(self._has_diarization and bool(self._speaker_fields))

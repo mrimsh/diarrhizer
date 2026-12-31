@@ -1,6 +1,7 @@
 """Inspect voice profiles on a recording without rewriting its transcript or diarization."""
 
 import math
+from bisect import bisect_left, bisect_right
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -137,17 +138,32 @@ def save_interval(scope, name, recording, start, end, result, revision, expected
 # @purpose: Compare several participants on the same acoustic windows without assigning speakers
 # @description: Each usable window is encoded once. Score each name independently. A highlighted
 #   winner also needs the normal lead over the runner-up. Leave silence and known overlaps blank.
-# @inputs: source, duration, compatible profile vectors, optional progress callback
+#   For a transcript recheck, separate adjacent phrases before scoring and limit the
+#   duration of a comparison so a speaker change inside one long turn can be detected.
+# @inputs: source, duration, compatible profile vectors, optional progress callback and phrase cuts
 # @outputs: chronological start/end, per-name cosine scores and optional leading name
 # @sideEffects: Local FFmpeg and model inference only. Never writes a job or profile.
 # @see: VOICE:RECORDING, DIARIZE:CALL_VOICES, VOICE:MATCH_NAMES
-def compare_recording(recording: Recording, duration: float, references: dict, progress=None) -> list:
+def _recheck_windows(ranges, cuts):
+    for start, end in ranges:
+        for cut in cuts[bisect_left(cuts, start + 1):bisect_right(cuts, end - 1)] + [end]:
+            if cut - start < 1:
+                continue
+            count = math.ceil((cut - start) / MIN_CLIP_SECONDS)
+            step = (cut - start) / count
+            for i in range(count):
+                yield start + i * step, start + (i + 1) * step if i + 1 < count else cut
+            start = cut
+
+
+def compare_recording(recording: Recording, duration: float, references: dict, progress=None, *, cuts=None) -> list:
     if not references or not math.isfinite(duration) or duration <= 0:
         raise ValueError("Для сравнения нужны запись и хотя бы один голосовой профиль.")
     spans = recording.spans()
     ranges = ([(0, duration)] if spans is None else
               sorted((a, min(b, duration)) for label, parts in spans.items() if label is not None for a, b in parts))
-    windows = [(a, b) for a, b in _windows(ranges) if b - a >= 1]
+    planned = _windows(ranges) if cuts is None else _recheck_windows(ranges, sorted(cuts))
+    windows = [(a, b) for a, b in planned if b - a >= 1]
     encoder = SpeakerEmbedding(track=recording.track)
     rows = []
     for i, (start, end) in enumerate(windows, 1):

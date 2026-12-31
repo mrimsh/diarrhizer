@@ -86,6 +86,7 @@ class _QueueLogHandler(logging.Handler):
 #   list, limits - ADAPTER:LLM_ACCOUNTS); a sign-in reports the address to open as an ("event", ...) message.
 #   run_voice_task() computes embeddings from saved job audio. Profile and name writes stay in the GUI.
 #   run_recording_task() analyzes an explicit selection or scores several voices on one timeline.
+#   The optional recheck passes phrase boundaries to separate voices within long diarized turns.
 # @inputs: queue, mode + run_pipeline() kwargs (picklable) | queue | job_dir + template/provider dicts + note | provider dict + env
 # @outputs: tuples on the queue (see module docstring)
 # @sideEffects: Everything run_pipeline does (files, GPU, model downloads); doctor's imports and probes;
@@ -118,7 +119,7 @@ def run_doctor_task(queue) -> None:
     queue.put(("checks", doctor.run_all_checks()))
 
 
-def run_recording_task(queue, recording, bounds, references) -> None:
+def run_recording_task(queue, recording, bounds, references, cuts=None) -> None:
     _ensure_std_streams()
     from diarrhizer.voice_recording import analyze_interval, compare_recording
 
@@ -127,7 +128,7 @@ def run_recording_task(queue, recording, bounds, references) -> None:
             result = analyze_interval(recording, *bounds)
         else:
             result = compare_recording(recording, bounds[1], references,
-                                       lambda done, total: queue.put(("progress", done, total)))
+                                       lambda done, total: queue.put(("progress", done, total)), cuts=cuts)
     except Exception as exc:
         queue.put(("failed", type(exc).__name__, str(exc)))
     else:

@@ -1,4 +1,4 @@
-# Diarrhizer 2.24
+# Diarrhizer 2.25
 
 By MRIMSH
 
@@ -8,7 +8,7 @@ input audio/video file → FFmpeg → WhisperX (ASR + alignment) → speaker dia
 Two front ends share one pipeline: a desktop GUI (`python -m diarrhizer_gui.app`, see [GUI](#gui))
 and a CLI (`python -m diarrhizer run …`).
 
-**2.24** is the shared application version for the CLI, desktop GUI and Windows launcher.
+**2.25** is the shared application version for the CLI, desktop GUI and Windows launcher.
 Check it with `python -m diarrhizer --version`; the GUI shows it in the window title and sidebar.
 Click the sidebar version to browse the local release notes. The launcher checks for updates at
 startup and hourly, highlights newer versions, and can show the commit message for the version on main.
@@ -691,6 +691,19 @@ Select a timestamp, listen to the reply alone or in context and check or edit th
 refreshes the exports. Closing the dialog leaves the suggestion pending. If the words cannot
 be isolated reliably, automatic changes and one-click confirmation are disabled for the reply.
 Use **Открыть в редакторе** to locate and split the phrase yourself.
+
+### Optional speaker recheck after diarization
+
+In a finished Result click **Перепроверить спикеров…**. This compares the saved audio with
+the compatible profiles in the job's own roster. The check uses the existing diarization and
+aligned words. It leaves the local track of a split recording alone. One-on-one calls with
+fixed channels have no model diarization to recheck.
+
+Review the proposed changes by time, speaker, profile, similarity and text. Double-click to
+listen. Changes that contradict saved names start unchecked. Select the fragments to keep
+and click **Применить выбранные**. Confirmed words from different labels for the same profile
+share one speaker on that track. Unmatched words retain their existing IDs. Applying the
+selection saves a manual revision and updates the exports. Cancel leaves the result unchanged.
 
 ### ASR settings and incomplete alignment
 
